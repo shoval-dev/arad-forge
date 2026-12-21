@@ -1,7 +1,7 @@
 [package]
 license = "GPL-3.0-only"
 name = "arad-forge"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Desktop workbench and automation tools for DNF PVF and NPK archives"
 
