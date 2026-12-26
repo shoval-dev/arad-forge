@@ -1536,7 +1536,7 @@ impl Review<'_> {
             assert!(self.app.session.is_existing_entry(&path));
             self.app.select_file(&path);
             self.capture("28-real-inlays", &["内容"]);
-            assert!(!self.has("编译版 ANI：可修改字段值，保存时保留二进制格式和原有帧结构。"));
+            assert!(!self.has("编译版 ANI：支持增删帧和标签，保存时保留二进制格式。"));
         }
         let mut candidates = Vec::new();
         self.app.session.tree.as_ref().unwrap().visit_paths_under(

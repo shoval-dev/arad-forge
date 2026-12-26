@@ -30,12 +30,20 @@ pub(crate) fn read_ani_import(incoming: &[u8]) -> Result<Option<Cow<'_, str>>, S
 }
 
 fn import_ani_text(text: Cow<'_, str>) -> Result<Option<Cow<'_, str>>, String> {
-    if !text.trim_start().starts_with('[') || text.contains('\0') {
+    if text.contains('\0')
+        || !text
+            .lines()
+            .map(super::strip_comment)
+            .map(str::trim)
+            .find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("#PVF_File"))
+            .is_some_and(|s| s.starts_with('['))
+    {
         return Err("导入文件不是有效的 ANI 文本或二进制 ANI".into());
     }
     Ok(Some(text))
 }
 
+const MAX_FRAMES: usize = 4096;
 const MAX_PATHS: usize = 64;
 const MAX_PATH_BYTES: usize = 1024;
 const NO_PATH: u16 = u16::MAX;
@@ -139,6 +147,9 @@ impl Tags<'_> {
         self.get(id).map_or(0, |v| u16::from_le_bytes([v[0], v[1]]))
     }
     fn put(&mut self, id: u16, bytes: Vec<u8>) -> Result<(), &'static str> {
+        if self.get(id) == Some(bytes.as_slice()) {
+            return Ok(());
+        }
         let mut matches = self.0.iter_mut().filter(|t| t.0 == id);
         if let Some(tag) = matches.next() {
             if matches.next().is_some() {
@@ -190,7 +201,7 @@ impl<'a> BinaryAni<'a> {
         let mut r = Reader(data);
         let count = r.word()? as usize;
         let npaths = r.word()? as usize;
-        if count > 4096 || npaths > MAX_PATHS || data.len() > 2 * 1024 * 1024 {
+        if count > MAX_FRAMES || npaths > MAX_PATHS || data.len() > 2 * 1024 * 1024 {
             return None;
         }
         let mut paths = Vec::with_capacity(npaths);

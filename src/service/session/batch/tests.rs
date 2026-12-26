@@ -428,7 +428,10 @@ fn compiled_ani_batch_transfer_previews_text_and_keeps_binary() {
     let second_file = dir.path().join("two.ani");
     let text = std::fs::read_to_string(&first_file).unwrap();
     assert_eq!(decode_binary_ani(&raw).unwrap(), text);
-    let edited = text.replace("a.img", "b.img");
+    let edited = format!(
+        "{}[PLAY SOUND] `event`\n[PRELOAD] 1\n",
+        text.replace("a.img", "b.img")
+    );
     std::fs::write(
         &first_file,
         format!("\u{feff}{}", edited.replace('\n', "\r\n")),

@@ -686,8 +686,7 @@ pub(crate) fn render_plain_text_while(
     })
 }
 
-pub(crate) const COMPILED_ANI_NOTE: &str =
-    "编译版 ANI：可修改字段值，保存时保留二进制格式和原有帧结构。";
+pub(crate) const COMPILED_ANI_NOTE: &str = "编译版 ANI：支持增删帧和标签，保存时保留二进制格式。";
 
 fn format_decoded_note(path_lower: &str, data: &[u8], dec: &DecodedText) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
