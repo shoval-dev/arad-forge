@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Editable text projection of a compiled ANI. Only the values of existing
-//! lines are editable; the original document owns the frame and tag layout.
+//! Reversible text projection of a compiled ANI.
+
+mod structure;
 
 use super::{BinaryAni, Frame, MAX_PATH_BYTES, MAX_PATHS, NO_PATH, Tags, label};
-use crate::core::media::ani::split_leading_tag;
 use std::{
     borrow::Cow,
     fmt::{self, Write},
@@ -12,7 +12,6 @@ use std::{
 
 const EFFECTS: [&str; 6] = ["NONE", "DODGE", "LINEARDODGE", "DARK", "XOR", "MONOCHROME"];
 const DAMAGE: [&str; 3] = ["NORMAL", "SUPERARMOR", "UNBREAKABLE"];
-const LAYOUT: &str = "编译版 ANI 仅支持修改字段值，请保留原有帧数、标签和顺序";
 
 pub fn decode_binary_ani(data: &[u8]) -> Option<String> {
     BinaryAni::parse(data)?.text()
@@ -39,7 +38,7 @@ pub fn encode_binary_ani(data: &[u8], text: &str) -> Result<Vec<u8>, String> {
     if same_ani_text(&before, text) {
         return Ok(data.to_vec());
     }
-    ani.edit(&before, text)?;
+    ani.edit(text)?;
     let out = ani.serialize();
     if BinaryAni::parse(&out).as_ref() != Some(&ani) {
         return Err("二进制 ANI 回读校验失败，未写入".into());
@@ -168,53 +167,6 @@ impl BinaryAni<'_> {
         Some(out)
     }
 
-    fn edit(&mut self, before: &str, text: &str) -> Result<(), String> {
-        let original_paths = self.paths.len();
-        let mut lines = text
-            .lines()
-            .enumerate()
-            .map(|(i, l)| (i + 1, l.trim()))
-            .filter(|(_, l)| !l.is_empty());
-        let mut frames = self.frames.iter_mut();
-        let mut frame: Option<&mut Frame> = None;
-        let mut box_index = 0;
-        for old in before.lines().filter(|l| !l.is_empty()) {
-            let (line, new) = lines.next().ok_or(LAYOUT)?;
-            let (tag, old_value) = split_leading_tag(old).ok_or(LAYOUT)?;
-            let (key, value) = split_leading_tag(new).ok_or(LAYOUT)?;
-            if key != tag {
-                return Err(format!("第 {line} 行应为 [{tag}]：{LAYOUT}"));
-            }
-            if tag.starts_with("FRAME") {
-                if value != old_value {
-                    return Err(LAYOUT.into());
-                }
-                if tag != "FRAME MAX" {
-                    frame = frames.next();
-                    box_index = 0;
-                }
-                continue;
-            }
-            if value != old_value {
-                let result = match frame.as_deref_mut() {
-                    None => set_flag(&mut self.header, tag, value),
-                    Some(f) => f.edit(&mut self.paths, box_index, tag, value),
-                };
-                result.map_err(|msg| format!("第 {line} 行 [{tag}]：{msg}"))?;
-            }
-            if matches!(tag, "DAMAGE BOX" | "ATTACK BOX") {
-                box_index += 1;
-            }
-        }
-        if lines.next().is_some() {
-            return Err(LAYOUT.into());
-        }
-        if self.paths.len() > original_paths {
-            self.assign_new_paths(original_paths)?;
-        }
-        Ok(())
-    }
-
     // Resolve against the original table until ALL edits are known. An earlier
     // frame may drop a path that a later frame still needs (including swaps).
     fn assign_new_paths(&mut self, original: usize) -> Result<(), String> {
@@ -261,7 +213,9 @@ impl BinaryAni<'_> {
             out.extend(f.pos.into_iter().flat_map(i32::to_le_bytes));
             f.tags.write(&mut out);
         }
-        if !self.padding.is_empty() {
+        if self.frames.is_empty() {
+            self.padding.clear();
+        } else if !self.padding.is_empty() {
             self.padding
                 .resize(out.len().next_multiple_of(4) - out.len(), 0);
             out.extend(&self.padding);
@@ -307,14 +261,17 @@ fn quoted(s: &str) -> EditResult<(&str, &str)> {
 
 fn set_flag(tags: &mut Tags, tag: &str, value: &str) -> EditResult {
     let [v] = numbers::<u8, 1>(value)?;
-    let (id, default) = match tag {
-        "LOOP" if v <= 1 => (0, 0),
-        "SHADOW" if v <= 2 => (1, 1),
-        "INTERPOLATION" if v <= 1 => (10, 0),
+    let (id, default, max) = match tag {
+        "LOOP" => (0, 0, 1),
+        "SHADOW" => (1, 1, 2),
+        "INTERPOLATION" => (10, 0, 1),
         _ => return Err("标志值超出范围"),
     };
     if tags.byte(id, default) == v {
         return Ok(());
+    }
+    if v > max {
+        return Err("标志值超出范围");
     }
     tags.put(id, vec![v])
 }
@@ -375,13 +332,7 @@ impl Frame<'_> {
             })
     }
 
-    fn edit(
-        &mut self,
-        paths: &mut Vec<Vec<u8>>,
-        box_index: usize,
-        tag: &str,
-        value: &str,
-    ) -> EditResult {
+    fn edit(&mut self, paths: &mut Vec<Vec<u8>>, tag: &str, value: &str) -> EditResult {
         match tag {
             "IMAGE" => {
                 let (path, tail) = quoted(value)?;
@@ -435,8 +386,23 @@ impl Frame<'_> {
                     self.tags.put(9, color.to_vec())?;
                 }
             }
-            "INTERPOLATION" | "SHADOW" => set_flag(&mut self.tags, tag, value)?,
-            "GRAPHIC EFFECT" if self.tags.word(11) == 6 => return Err("扩展特效参数暂不支持修改"),
+            "INTERPOLATION" => set_flag(&mut self.tags, tag, value)?,
+            "SHADOW" => {
+                // An explicit frame override of 1 differs from inheriting the header.
+                let [v] = numbers::<u8, 1>(value)?;
+                if v > 2 && self.tags.get(1) != Some(&[v][..]) {
+                    return Err("标志值超出范围");
+                }
+                self.tags.put(1, vec![v])?;
+            }
+            "GRAPHIC EFFECT" if !value.starts_with('`') => {
+                let effect = numbers::<u16, 3>(value)?;
+                if effect[0] != 6 {
+                    return Err("未知的扩展特效类型");
+                }
+                self.tags
+                    .put(11, effect.into_iter().flat_map(u16::to_le_bytes).collect())?;
+            }
             "GRAPHIC EFFECT" | "DAMAGE TYPE" => {
                 let (name, tail) = quoted(value)?;
                 let (id, options): (u16, &[&str]) = if tag == "GRAPHIC EFFECT" {
@@ -454,7 +420,9 @@ impl Frame<'_> {
                 } else if !tail.is_empty() {
                     return Err("参数过多");
                 }
-                self.tags.put(id, bytes)?;
+                if code != 0 || self.tags.get(id).is_some() {
+                    self.tags.put(id, bytes)?;
+                }
             }
             "DELAY" => {
                 let [ms] = numbers::<i32, 1>(value)?;
@@ -463,25 +431,36 @@ impl Frame<'_> {
                 }
             }
             "DAMAGE BOX" | "ATTACK BOX" => {
-                self.boxes.0[box_index].1 = Cow::Owned(
-                    numbers::<i32, 6>(value)?
-                        .into_iter()
-                        .flat_map(i32::to_le_bytes)
-                        .collect(),
-                );
+                if self.boxes.0.len() >= u16::MAX as usize {
+                    return Err("碰撞框数量超过上限");
+                }
+                let id = if tag == "DAMAGE BOX" { 14 } else { 15 };
+                let payload = numbers::<i32, 6>(value)?
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect();
+                self.boxes.0.push((id, Cow::Owned(payload)));
             }
             "PLAY SOUND" => {
                 let (name, tail) = quoted(value)?;
                 if !tail.is_empty() {
                     return Err("参数过多");
                 }
-                let original = self.tags.get(16).ok_or(LAYOUT)?;
-                let sound = string_bytes(name, 259, &original[4..])?;
+                let original = self.tags.get(16).map(|v| &v[4..]);
+                if original.is_some_and(|bytes| label(bytes) == name) {
+                    return Ok(());
+                }
+                let sound = string_bytes(name, 259, original.unwrap_or_default())?;
                 let mut bytes = (sound.len() as u32).to_le_bytes().to_vec();
                 bytes.extend(sound);
                 self.tags.put(16, bytes)?;
             }
-            _ => return Err(LAYOUT),
+            "PRELOAD" => match numbers::<u8, 1>(value)? {
+                [1] => self.tags.put(17, Vec::new())?,
+                [0] => self.tags.0.retain(|(id, _)| *id != 17),
+                _ => return Err("预加载标志应为 0 或 1"),
+            },
+            _ => return Err("不支持的帧标签"),
         }
         Ok(())
     }

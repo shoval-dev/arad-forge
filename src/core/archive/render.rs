@@ -554,7 +554,12 @@ fn render_nkpi_or_protected(
             notes: Vec::new(),
         });
     }
-    if is_token_script && mode == DecompileMode::Compatible {
+    // An empty type-1 stream has no structured preview. Keep its script
+    // identity for export and explicit import after deleting the last tag.
+    let empty_script = data_type == Some(1)
+        && data.len() <= 2
+        && split_token_stream(data).is_some_and(|(_, tokens)| tokens.is_empty());
+    if is_token_script && (mode == DecompileMode::Compatible || empty_script) {
         if let Some(limited) = nkpi_script_preview_limit(data) {
             return limited;
         }
@@ -686,8 +691,7 @@ pub(crate) fn render_plain_text_while(
     })
 }
 
-pub(crate) const COMPILED_ANI_NOTE: &str =
-    "编译版 ANI：可修改字段值，保存时保留二进制格式和原有帧结构。";
+pub(crate) const COMPILED_ANI_NOTE: &str = "编译版 ANI：支持增删帧和标签，保存时保留二进制格式。";
 
 fn format_decoded_note(path_lower: &str, data: &[u8], dec: &DecodedText) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();

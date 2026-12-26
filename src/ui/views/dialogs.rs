@@ -149,7 +149,7 @@ impl AradForgeApp {
             return false;
         }
         if self.has_drafts() {
-            ui.toast("请先应用或放弃未应用的草稿，再导入原始字节");
+            ui.toast("请先应用或放弃未应用的草稿，再导入文件");
             return false;
         }
         true
@@ -159,7 +159,7 @@ impl AradForgeApp {
         if !self.allow_raw_import(ui) {
             return;
         }
-        let dlg = FileDialog::open_file().title("导入原始字节");
+        let dlg = FileDialog::open_file().title("导入并覆盖当前文件");
         self.dialogs.window(ui.window()).pick(
             ui,
             dlg,

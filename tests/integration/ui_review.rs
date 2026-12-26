@@ -26,6 +26,36 @@ use super::{
 const SCRIPT: &str = "skill/swordman/ghostslash.skl";
 
 #[test]
+fn offscreen_nkpi_opens_editable_and_applies_tag_changes_with_ctrl_s() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("script.pvf");
+    std::fs::write(&input, super::archive::nkpi_edit_fixture(false, true)).unwrap();
+    let mut review = Review::new(dir.path(), ThemeId::ZedOneLight, (1280., 800., 1.));
+    review
+        .app
+        .load_source_sync(Source::open(&input, EncodingChoice::Auto).unwrap());
+    review.app.select_file("script.skl");
+    review.frame();
+    let original = review.app.editor.text();
+    let raw = review.app.session.selected_raw.clone();
+    assert!(original.starts_with("#PVF_File"));
+    assert!(review.app.session.is_script_editable);
+    let changed = format!("{original}\n[required level]\n\t12\n");
+    review.app.editor.replace_all_text(&changed, 1);
+    review.frame();
+    review.shortcut("ctrl-s");
+    assert_eq!(review.app.session.history.cursor, 1);
+    assert!(review.app.editor.text().contains("[required level]"));
+    assert_eq!(review.app.session.selected_raw.len(), raw.len() + 10);
+    review.app.editor.replace_all_text(&original, 1);
+    review.frame();
+    review.shortcut("ctrl-s");
+    assert_eq!(review.app.session.history.cursor, 2);
+    assert_eq!(review.app.session.selected_raw, raw);
+    assert_eq!(review.app.editor.text(), original);
+}
+
+#[test]
 fn offscreen_tag_editor_picker_and_scoped_replace() {
     const PATH: &str = "etc/tag-review.etc";
     const ORIGINAL: &str = "[first group]\r\n[type]\r\n200\r\n[/first group]\n[second group]\n[type]\r\n100\r200\n[/second group]\n";
@@ -271,7 +301,11 @@ fn real_pvf_tag_editor_review() {
             let start = Instant::now();
             review.app.load_source_sync(source);
             let install = ms(start);
-            review.app.session.decompile_mode = DecompileMode::Compatible;
+            if review.app.session.source_is_nkpi && review.app.session.source_can_edit {
+                assert_eq!(review.app.session.decompile_mode, DecompileMode::Compatible);
+            } else {
+                review.app.session.decompile_mode = DecompileMode::Compatible;
+            }
             review.app.session.auto_links = false;
             let mut document = None;
             for path in candidates {
@@ -1155,7 +1189,7 @@ impl Review<'_> {
             self.click("编辑 Token");
         }
         self.shortcut("ctrl-h");
-        self.type_text(if self.app.session.source_is_nkpi {
+        self.type_text(if self.app.editor.text().starts_with("#NKPI_Tokens") {
             "#NKPI_Tokens"
         } else {
             &tag_label
@@ -1536,7 +1570,7 @@ impl Review<'_> {
             assert!(self.app.session.is_existing_entry(&path));
             self.app.select_file(&path);
             self.capture("28-real-inlays", &["内容"]);
-            assert!(!self.has("编译版 ANI：可修改字段值，保存时保留二进制格式和原有帧结构。"));
+            assert!(!self.has("编译版 ANI：支持增删帧和标签，保存时保留二进制格式。"));
         }
         let mut candidates = Vec::new();
         self.app.session.tree.as_ref().unwrap().visit_paths_under(

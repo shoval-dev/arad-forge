@@ -428,7 +428,10 @@ fn compiled_ani_batch_transfer_previews_text_and_keeps_binary() {
     let second_file = dir.path().join("two.ani");
     let text = std::fs::read_to_string(&first_file).unwrap();
     assert_eq!(decode_binary_ani(&raw).unwrap(), text);
-    let edited = text.replace("a.img", "b.img");
+    let edited = format!(
+        "{}[PLAY SOUND] `event`\n[PRELOAD] 1\n",
+        text.replace("a.img", "b.img")
+    );
     std::fs::write(
         &first_file,
         format!("\u{feff}{}", edited.replace('\n', "\r\n")),
@@ -792,15 +795,23 @@ fn cancelled_compilation_rolls_back_temporary_string_table_entries() {
         edits: Vec::new(),
     });
     let checks = std::cell::Cell::new(0);
-    let result = WorkspaceSession::prepare_batch(&src, 0, None, &edits, false, Vec::new(), || {
-        checks.set(checks.get() + 1);
-        // Both paths validated and rendered, first script already compiled.
-        if checks.get() == 6 {
-            Err("cancel".into())
-        } else {
-            Ok(())
-        }
-    });
+    let result = WorkspaceSession::prepare_batch(
+        &src,
+        0,
+        None,
+        &edits,
+        BatchInput::Import,
+        Vec::new(),
+        || {
+            checks.set(checks.get() + 1);
+            // Both paths validated and rendered, first script already compiled.
+            if checks.get() == 6 {
+                Err("cancel".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
     assert!(matches!(result, Err(msg) if msg == "cancel"));
     let guard = src.read().unwrap();
     let Source::Classic(pack) = &*guard else {
@@ -2732,13 +2743,19 @@ fn dir_import_on_nkpi_creates_missing_and_updates_existing_with_hash_save_and_un
         encoder.write_all(raw).unwrap();
         encoder.finish().unwrap()
     }
+    // Keep a pre-existing, noncanonical .lst path. Only newly introduced
+    // bad paths should be rejected when importing a compatible script.
+    let mut str_a = b"\0pcbang\0".to_vec();
+    let dir_id = 2i32;
+    let legacy_id = (str_a.len() * 2) as i32;
+    str_a.extend_from_slice(b"pcbang/legacy.ui\0");
+    let mut registry = vec![5];
+    registry.extend(legacy_id.to_le_bytes());
     let files: &[(&str, &str, u32, &[u8])] = &[
+        ("pcbang", "index.lst", 1, &registry),
         ("pcbang", "play.ui", 1, &[1, 7, 0, 0, 0]),
         ("pcbang", "note.txt", 3, &[255, 254, b'a', 0, 0, 0]),
     ];
-    let mut str_a = vec![0u8];
-    let dir_id = (str_a.len() * 2) as i32;
-    str_a.extend_from_slice(b"pcbang\0");
     let mut rows = Vec::new();
     let mut group = Vec::new();
     let mut hash_pairs = Vec::new();
@@ -2826,6 +2843,38 @@ fn dir_import_on_nkpi_creates_missing_and_updates_existing_with_hash_save_and_un
     session.load_source_sync(opened);
     let src = session.source_clone().unwrap();
 
+    let path = "pcbang/index.lst";
+    let file = dir.path().join("index.lst");
+    let before = session.select_file(path).unwrap().text;
+    let import = DirImport {
+        dir: "pcbang".into(),
+        files: vec![file.clone()],
+    };
+    std::fs::write(&file, format!("\u{feff}{before}\r\n[extra]\r\n42")).unwrap();
+    let plan = import
+        .import(&src, session.history.revision(), &Cancellation::default())
+        .unwrap();
+    assert_eq!(plan.diffs[path].before, before);
+    assert_eq!(plan.failed, 0, "{:?}", plan.rows[0].diagnostics);
+    session
+        .commit_batch(plan.batch.unwrap(), "import", HistoryActor::User)
+        .unwrap();
+    assert!(
+        session
+            .refresh_selected_file()
+            .unwrap()
+            .text
+            .contains("[extra]")
+    );
+    session.checkout_history(0).unwrap();
+    assert_eq!(src.read().unwrap().read_file(path), registry);
+    std::fs::write(&file, format!("{before}\n`pcbang/invalid.ui`\n")).unwrap();
+    let invalid = import
+        .import(&src, session.history.revision(), &Cancellation::default())
+        .unwrap();
+    assert_eq!(invalid.failed, 1);
+    assert_eq!(src.read().unwrap().read_file(path), registry);
+
     // Import BOTH new files (#NKPI_Tokens, #PVF_File with BOM & string literal, UTF-8 text)
     // AND updated existing files (#NKPI_Tokens with BOM + UTF-16LE text) in one batch.
     let daily = dir.path().join("daily.ui");
@@ -2877,7 +2926,7 @@ fn dir_import_on_nkpi_creates_missing_and_updates_existing_with_hash_save_and_un
     assert!(summary.contains("bad=0"), "{summary}");
     let reopened = Source::open(&out_pvf, EncodingChoice::Fixed(TextEncoding::UTF8)).unwrap();
     assert!(reopened.can_edit_tree());
-    assert_eq!(reopened.file_count(), 5);
+    assert_eq!(reopened.file_count(), 6);
     assert_eq!(reopened.verify().bad_count, 0);
     assert_eq!(reopened.read_file("pcbang/daily.ui"), [1, 9, 0, 0, 0]);
     match reopened.render(

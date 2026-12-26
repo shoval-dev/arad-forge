@@ -15,10 +15,11 @@ pub(super) fn nkpi_affects_linked_names(path: &str) -> bool {
 }
 
 pub(crate) fn has_pvf_file_header(text: &str) -> bool {
-    text.trim_start()
-        .lines()
-        .next()
-        .is_some_and(|line| line.trim().eq_ignore_ascii_case("#pvf_file"))
+    // Match the compatible compiler: comments may precede the header.
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .is_some_and(|line| line.eq_ignore_ascii_case("#pvf_file"))
 }
 
 pub(crate) fn has_nkpi_tokens_header(text: &str) -> bool {

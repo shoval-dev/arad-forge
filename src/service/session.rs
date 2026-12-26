@@ -511,8 +511,17 @@ impl WorkspaceSession {
         self.source_can_edit = source.can_edit();
         self.source_can_edit_tree = source.can_edit_tree();
         self.source_is_classic = matches!(source, Source::Classic(_));
+        let was_nkpi = self.source_is_nkpi;
         self.source_is_nkpi = matches!(source, Source::Nkpi(_) | Source::Protected(_));
-        if !self.source_is_nkpi && self.decompile_mode == DecompileMode::NkpiTokens {
+        // Structured NKPI output is a preview, not a reversible script.
+        if self.source_is_nkpi
+            && self.source_can_edit
+            && self.decompile_mode != DecompileMode::NkpiTokens
+        {
+            self.decompile_mode = DecompileMode::Compatible;
+        } else if !self.source_is_nkpi
+            && (was_nkpi || self.decompile_mode == DecompileMode::NkpiTokens)
+        {
             self.decompile_mode = DecompileMode::Structured;
         }
         let encoding = source.effective_encoding().short_name();
@@ -553,6 +562,9 @@ impl WorkspaceSession {
         self.source_can_edit = false;
         self.source_can_edit_tree = false;
         self.source_is_classic = false;
+        if self.source_is_nkpi {
+            self.decompile_mode = DecompileMode::Structured;
+        }
         self.source_is_nkpi = false;
         self.expanded.clear();
         self.rows.clear();

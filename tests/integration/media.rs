@@ -684,6 +684,96 @@ fn opaque_classic_ani_single_file_import_keeps_raw_replacement() {
 }
 
 #[test]
+fn compiled_ani_rebuilds_sections_without_moving_hidden_fields_between_frames() {
+    let mut raw = vec![3, 0, 0, 0, 1, 0, 28, 0, 7, 0];
+    for id in 0..3 {
+        raw.extend([0, 0, 255, 255]);
+        raw.extend([0; 8]);
+        raw.extend([2, 0, 23, 0, id, 9, 8, 7, 12, 0, 30, 0, 0, 0]);
+    }
+    let text = "// edit\n#PVF_File\n[FRAME MAX]\n3\n[LOOP] 1\n\
+        [FRAME002]\n[PLAY SOUND]\n`hit // sound`\n[DELAY] 31 // ms\n\
+        [ATTACK BOX] 1 2 3 4 5 6\n[DAMAGE BOX] 6 5 4 3 2 1\n[ATTACK BOX] 2 3 4 5 6 7\n\
+        [FRAME003]\n[PRELOAD] 1\n[SHADOW] 1\n[IMAGE POS] -2 3\n[IMAGE]\n`new.img` 9\n\
+        [FRAME000]\n[GRAPHIC EFFECT] 6 2 50\n[IMAGE] `new.img` 2\n";
+    let edited = encode_binary_ani(&raw, text).unwrap();
+    assert!(edited.windows(4).any(|w| w == [28, 0, 7, 0]));
+    let markers: Vec<_> = edited
+        .windows(6)
+        .filter(|w| w[..2] == [23, 0] && w[3..] == [9, 8, 7])
+        .map(|w| w[2])
+        .collect();
+    assert_eq!(markers, [2, 0]);
+    let preview = parse_binary_ani(&edited).unwrap();
+    assert_eq!(preview.frames.len(), 3);
+    assert_eq!(preview.frames[1].image_path, "new.img");
+    assert_eq!(preview.frames[1].frame_index, 9);
+    let decoded = decode_binary_ani(&edited).unwrap();
+    assert!(decoded.contains("[PLAY SOUND] `hit // sound`"));
+    assert!(decoded.contains("[PRELOAD] 1\n[SHADOW] 1"));
+    assert!(
+        decoded.contains(
+            "[ATTACK BOX] 1 2 3 4 5 6\n[DAMAGE BOX] 6 5 4 3 2 1\n[ATTACK BOX] 2 3 4 5 6 7"
+        )
+    );
+    assert!(!decoded.contains("[DELAY] 30"));
+    let removed = encode_binary_ani(&edited, "[FRAME000]\n[DELAY] 42\n").unwrap();
+    let decoded = decode_binary_ani(&removed).unwrap();
+    assert!(decoded.contains("[FRAME MAX] 1"));
+    assert!(!decoded.contains("BOX]") && !decoded.contains("[PLAY SOUND]"));
+    assert!(!decoded.contains("[PRELOAD]"));
+    assert!(removed.windows(6).any(|w| w == [23, 0, 2, 9, 8, 7]));
+    let empty = encode_binary_ani(&removed, "[FRAME MAX] 0").unwrap();
+    assert!(decode_binary_ani(&empty).unwrap().contains("[FRAME MAX] 0"));
+    for bad in [
+        "",
+        "[FRAME000]",
+        "[FRAME4096]\n[DELAY] 0",
+        "[FRAME000]\n[UNKNOWN] 0",
+        "[FRAME000]\n[DELAY] 1\n[delay] 2",
+        "[FRAME000]\n[ATTACK BOX] 1 2",
+        "[FRAME000]\n[PRELOAD] 2",
+        "[FRAME000]\n[PLAY SOUND] `missing",
+    ] {
+        assert!(encode_binary_ani(&raw, bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn compiled_ani_structural_import_is_atomic_undoable_and_reopens_as_binary() {
+    use arad_forge::service::WorkspaceSession;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("edited.ani");
+    let output = dir.path().join("copy.pvf");
+    let path = "animation/new.ani";
+    let raw = [0; 6];
+    let mut pack = crate::fixtures::build_test_pack();
+    pack.upsert_file_by_path(path, &raw);
+    let mut session = WorkspaceSession::for_cli(Source::Classic(pack), false);
+    session.select_file(path).unwrap();
+    let text = "// header\n#PVF_File\n[FRAME MAX] 1\n[FRAME000]\n[IMAGE]\n`tile.img` 2\n[DELAY] 55\n[PLAY SOUND] `hit`";
+    std::fs::write(&input, format!("{text}\n[DELAY] 19")).unwrap();
+    assert!(session.import_raw_bytes(&input).is_err());
+    assert_eq!(session.history.cursor, 0);
+    assert_eq!(session.selected_raw, raw);
+    std::fs::write(&input, text).unwrap();
+    session.import_raw_bytes(&input).unwrap();
+    let changed = session.selected_raw.clone();
+    session.checkout_history(0).unwrap();
+    assert_eq!(session.selected_raw, raw);
+    session.checkout_history(1).unwrap();
+    session.save_verified_copy(&output).unwrap();
+    let reopened = Source::open(&output, EncodingChoice::Auto).unwrap();
+    let saved = reopened.read_file(path);
+    assert_eq!(saved, changed);
+    assert!(
+        decode_binary_ani(&saved)
+            .unwrap()
+            .contains("[PLAY SOUND] `hit`")
+    );
+}
+
+#[test]
 fn compiled_ani_distinguishes_empty_headers_and_extended_effects() {
     let header = [0, 0, 0, 0, 1, 0, 1, 0, 0];
     assert_eq!(
