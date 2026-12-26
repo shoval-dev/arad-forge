@@ -971,6 +971,197 @@ fn legacy_channel_config_validates_and_roundtrips() {
     std::fs::remove_file(output).unwrap();
 }
 
+#[test]
+fn compiled_script_import_does_not_replace_classic_bytecode_with_invalid_text() {
+    use arad_forge::service::WorkspaceSession;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("edit.skl");
+    let mut session =
+        WorkspaceSession::for_cli(Source::Classic(crate::fixtures::build_test_pack()), false);
+    session
+        .select_file("skill/swordman/ghostslash.skl")
+        .unwrap();
+    let raw = session.selected_raw.clone();
+    for invalid in [
+        b"[name]\n`missing header`".as_slice(),
+        b"#PVF_File\n[bad]\n\xff",
+    ] {
+        std::fs::write(&file, invalid).unwrap();
+        assert!(session.import_raw_bytes(&file).is_err());
+        assert_eq!(session.selected_raw, raw);
+    }
+    std::fs::write(&file, &raw).unwrap();
+    session.import_raw_bytes(&file).unwrap();
+    assert_eq!(session.history.cursor, 0);
+}
+
+#[test]
+fn nkpi_import_uses_the_file_dialect_and_keeps_preview_read_only() {
+    use arad_forge::core::archive::DecompileMode;
+    use arad_forge::service::{EditOutcome, WorkspaceSession};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.pvf");
+    let file = dir.path().join("edit.skl");
+    let path = "test.skl";
+    let initial = [1, 7, 0, 0, 0];
+    std::fs::write(
+        &input,
+        nkpi_fixture(
+            false,
+            true,
+            [path, "neighbor.bin", "note.txt"],
+            &initial,
+            &[],
+        ),
+    )
+    .unwrap();
+    let mut session =
+        WorkspaceSession::for_cli(Source::open(&input, EncodingChoice::Auto).unwrap(), false);
+    session.decompile_mode = DecompileMode::NkpiTokens;
+    let tokens = session.select_file(path).unwrap().text;
+    std::fs::write(
+        &file,
+        "\u{feff}// comment\r\n#PVF_File\r\n[tag]\r\n\t42\r\n",
+    )
+    .unwrap();
+    session.import_raw_bytes(&file).unwrap();
+    assert_eq!(session.decompile_mode, DecompileMode::NkpiTokens);
+    assert_eq!(session.selected_raw.len(), 10);
+    assert_eq!(session.selected_raw[0], 3);
+    let changed = session.selected_raw.clone();
+    session.decompile_mode = DecompileMode::Structured;
+    assert!(session.refresh_selected_file().unwrap().read_only);
+    assert!(matches!(
+        session.apply_edit(&tokens),
+        EditOutcome::NotEditable
+    ));
+    let export = dir.path().join("export.skl");
+    session.export_selected(&export).unwrap();
+    session.import_raw_bytes(&export).unwrap();
+    assert_eq!(session.history.cursor, 1);
+    std::fs::write(&file, tokens).unwrap();
+    session.import_raw_bytes(&file).unwrap();
+    assert_eq!(session.selected_raw, initial);
+    assert_eq!(session.decompile_mode, DecompileMode::Structured);
+    assert!(!session.is_editable_file());
+    session.checkout_history(1).unwrap();
+    assert_eq!(session.selected_raw, changed);
+    session.decompile_mode = DecompileMode::Compatible;
+    session.refresh_selected_file().unwrap();
+    assert!(matches!(
+        session.apply_edit("#PVF_File\n"),
+        EditOutcome::Applied { .. }
+    ));
+    assert!(session.selected_raw.is_empty());
+    assert!(session.is_script_editable);
+    assert!(matches!(
+        session.apply_edit("#PVF_File\n[restored]\n\t10"),
+        EditOutcome::Applied { .. }
+    ));
+    assert_eq!(session.selected_raw.len(), 10);
+}
+
+#[test]
+fn empty_nkpi_script_in_structured_view_exports_and_reimports_as_script() {
+    use arad_forge::core::archive::DecompileMode;
+    use arad_forge::service::WorkspaceSession;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.pvf");
+    let file = dir.path().join("edit.skl");
+    let path = "test.skl";
+    for prefix in [&[][..], &[0xb0, 0xd0][..]] {
+        std::fs::write(
+            &input,
+            nkpi_fixture(false, true, [path, "neighbor.bin", "note.txt"], prefix, &[]),
+        )
+        .unwrap();
+        let mut session =
+            WorkspaceSession::for_cli(Source::open(&input, EncodingChoice::Auto).unwrap(), false);
+        session.decompile_mode = DecompileMode::Structured;
+        assert!(session.select_file(path).unwrap().read_only);
+        session.export_selected(&file).unwrap();
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.trim(), "#PVF_File");
+        text.push_str("\n[tag]\n42\n");
+        std::fs::write(&file, text).unwrap();
+        session.import_raw_bytes(&file).unwrap();
+        assert!(session.selected_raw.starts_with(prefix));
+        assert_eq!(session.selected_raw.len(), prefix.len() + 10);
+        assert!(!session.is_editable_file());
+        session.checkout_history(0).unwrap();
+        assert_eq!(session.selected_raw, prefix);
+        std::fs::remove_file(&file).unwrap();
+    }
+}
+
+#[test]
+fn nkpi_default_script_edit_and_import_preserve_types_preview_and_history() {
+    use arad_forge::core::archive::DecompileMode;
+    use arad_forge::service::{EditOutcome, WorkspaceSession};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.pvf");
+    let output = dir.path().join("copy.pvf");
+    let file = dir.path().join("edit.ani");
+    let path = "test.ani";
+    let initial = [0xb0, 0xd0, 1, 7, 0, 0, 0];
+    std::fs::write(
+        &input,
+        nkpi_fixture(
+            false,
+            true,
+            [path, "neighbor.bin", "note.txt"],
+            &initial,
+            &[],
+        ),
+    )
+    .unwrap();
+    let mut session =
+        WorkspaceSession::for_cli(Source::open(&input, EncodingChoice::Auto).unwrap(), false);
+    let original = session.select_file(path).unwrap();
+    assert!(!original.read_only && original.text.starts_with("#PVF_File"));
+    session.export_selected(&file).unwrap();
+    session.import_raw_bytes(&file).unwrap();
+    assert_eq!(session.history.cursor, 0);
+    let script = format!(
+        "{}\n[FRAME MAX]\n1\n[FRAME000]\n[IMAGE]\n{{6=`sprite/a.img`}}\n4\n[DELAY]\n56\n",
+        original.text
+    );
+    std::fs::write(&file, format!("\u{feff}{}", script.replace('\n', "\r\n"))).unwrap();
+    session.import_raw_bytes(&file).unwrap();
+    assert!(session.selected_raw.starts_with(&initial));
+    let frame = &session.selected_ani.as_ref().unwrap().frames[0];
+    assert_eq!(frame.image_path, "sprite/a.img");
+    assert_eq!(frame.frame_index, 4);
+    let changed = session.selected_raw.clone();
+    std::fs::write(&file, format!("{script}\n[bad")).unwrap();
+    assert!(session.import_raw_bytes(&file).is_err());
+    assert_eq!(session.history.cursor, 1);
+    assert_eq!(session.selected_raw, changed);
+    session.checkout_history(0).unwrap();
+    assert_eq!(session.selected_raw, initial);
+    session.checkout_history(1).unwrap();
+    session.decompile_mode = DecompileMode::Structured;
+    assert!(session.refresh_selected_file().unwrap().read_only);
+    let export = dir.path().join("compatible.ani");
+    session.export_selected(&export).unwrap();
+    assert!(
+        std::fs::read_to_string(export)
+            .unwrap()
+            .contains("{6=`sprite/a.img`}")
+    );
+    session.save_verified_copy(&output).unwrap();
+    let reopened = Source::open(&output, EncodingChoice::Auto).unwrap();
+    assert_eq!(reopened.read_file(path), changed);
+    assert_eq!(reopened.read_file("neighbor.bin"), b"keep");
+    let mut session = WorkspaceSession::for_cli(reopened, false);
+    session.select_file(path).unwrap();
+    assert!(matches!(
+        session.apply_edit(&original.text),
+        EditOutcome::Applied { .. }
+    ));
+    assert_eq!(session.selected_raw, initial);
+}
+
 pub(super) fn nkpi_edit_fixture(alternate: bool, guarded: bool) -> Vec<u8> {
     nkpi_fixture(
         alternate,

@@ -13,6 +13,7 @@ use crate::core::archive::classic::pack::PayloadState;
 use crate::core::archive::classic::tables::{StringDelta, TableCheckpoint};
 use crate::core::archive::nkpi::decompiler::{
     NkpiMutablePool, compile_compatible_nkpi_with_pool, compile_tokens, compile_tokens_with_intern,
+    split_token_stream,
 };
 use crate::core::archive::render::{is_compiled_ani_candidate, is_text_like_ext};
 use crate::core::archive::row_edit::NewEntrySpec;
@@ -108,6 +109,16 @@ struct PreparedOp {
     after_bytes: Option<Vec<u8>>,
     nkpi_data_type: Option<u32>,
     diagnostics: Vec<(usize, String)>,
+}
+
+// Only file imports accept the reversible #PVF_File dialect for existing
+// NKPI scripts. Automation still requires an explicit token baseline.
+pub(super) enum BatchInput {
+    #[cfg(feature = "gui")]
+    Import,
+    Automation {
+        auto_links: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,19 +423,12 @@ impl RenderedEntry {
         };
         let is_script_editable = match (&rendered, source) {
             (Rendered::Script { .. }, Source::Classic(_)) => true,
-            (Rendered::Script { text, .. }, Source::Nkpi(archive)) => {
-                // Non-type-1 data can fall back to a structured script preview
-                // even in token mode. Conversely a real token stream can be empty.
-                mode == DecompileMode::NkpiTokens
+            (Rendered::Script { text, .. }, Source::Nkpi(_) | Source::Protected(_)) => {
+                // A non-script can have a script-like preview. Only type 1 is
+                // reversible, including an empty stream after the last deletion.
+                matches!(mode, DecompileMode::NkpiTokens | DecompileMode::Compatible)
                     && editable(text)
-                    && archive
-                        .find(&path)
-                        .is_some_and(|entry| entry.data_type == 1)
-            }
-            (Rendered::Script { text, .. }, Source::Protected(archive)) => {
-                mode == DecompileMode::NkpiTokens
-                    && editable(text)
-                    && archive.find(&path).is_some_and(|rec| rec.data_type == 1)
+                    && source.entry_nkpi_data_type(&path) == Some(1)
             }
             _ => false,
         };
@@ -848,7 +852,15 @@ impl WorkspaceSession {
     ) -> Result<RenderedEntry, String> {
         let src_arc = self.source.as_ref().ok_or("当前未打开任何 PVF/NPK 封包")?;
         let guard = src_arc.read().unwrap_or_else(|e| e.into_inner());
-        RenderedEntry::read(&guard, path_raw, mode, auto_links)
+        let mut entry = RenderedEntry::read(&guard, path_raw, mode, auto_links)?;
+        // Automation patches always target the token representation, even
+        // though interactive file imports can also compile compatible text.
+        if matches!(&*guard, Source::Nkpi(_) | Source::Protected(_))
+            && mode != DecompileMode::NkpiTokens
+        {
+            entry.is_script_editable = false;
+        }
+        Ok(entry)
     }
 
     /// Validate without modifying the archive, editor, tree, or history.
@@ -876,7 +888,7 @@ impl WorkspaceSession {
                 .as_deref()
                 .map(|p| (p, self.selected_raw.as_slice())),
             items,
-            auto_links,
+            BatchInput::Automation { auto_links },
             Vec::new(),
             || Ok(()),
         )
@@ -887,10 +899,15 @@ impl WorkspaceSession {
         history_revision: u64,
         selected: Option<(&str, &[u8])>,
         items: &[BatchFileEdit],
-        auto_links: bool,
+        input: BatchInput,
         raw_imports: Vec<(String, Vec<u8>)>,
         check_cancel: impl Fn() -> Result<(), String>,
     ) -> Result<PreparedAiBatch, String> {
+        let (auto_links, file_import) = match input {
+            #[cfg(feature = "gui")]
+            BatchInput::Import => (false, true),
+            BatchInput::Automation { auto_links } => (auto_links, false),
+        };
         if items.is_empty() && raw_imports.is_empty() {
             return Err("批量编辑列表不能为空".into());
         }
@@ -1103,7 +1120,27 @@ impl WorkspaceSession {
                             item.path
                         ));
                     }
-                    let entry = RenderedEntry::read(source, &path, mode, auto_links)?;
+                    // Validate .lst paths and record the history diff against the
+                    // same dialect that the file importer showed in its preview.
+                    let edit_mode = if file_import
+                        && is_nkpi_like
+                        && item.content.as_deref().is_some_and(has_pvf_file_header)
+                    {
+                        DecompileMode::Compatible
+                    } else {
+                        mode
+                    };
+                    let entry = RenderedEntry::read(source, &path, edit_mode, auto_links)?;
+                    if is_nkpi_like && entry.is_script_editable {
+                        nkpi_mode = Some(if edit_mode == DecompileMode::Compatible {
+                            NkpiScriptMode::Compatible {
+                                has_magic: split_token_stream(&entry.raw)
+                                    .is_some_and(|(magic, _)| magic),
+                            }
+                        } else {
+                            NkpiScriptMode::Tokens
+                        });
+                    }
                     if !entry.is_script_editable && !entry.is_text_editable {
                         return Err(format!("文件 {path} 不可编辑（需要可编译脚本或无损文本）"));
                     }
@@ -1185,7 +1222,11 @@ impl WorkspaceSession {
                 {
                     op.diagnostics.push(diag);
                 } else if script && matches!(format, BatchFormat::Nkpi { .. }) {
-                    nkpi_scripts.push((prepared.len(), NkpiScriptMode::Tokens, text));
+                    nkpi_scripts.push((
+                        prepared.len(),
+                        nkpi_mode.unwrap_or(NkpiScriptMode::Tokens),
+                        text,
+                    ));
                 } else {
                     match prepare_replacement(source, &op.path, script, raw, &text) {
                         Ok(bytes) => op.after_bytes = Some(bytes),

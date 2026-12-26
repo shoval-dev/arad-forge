@@ -115,113 +115,137 @@ struct AniToken {
     quoted: bool,
 }
 
-/// Parses plain-text or Classic/NKPI-decompiled `.ani` script text.
-///
-/// Supports both legacy `[IMAGE] \`path\` idx` and modern `RDARScriptAnimation`
-/// `[IMAGE PATH] ... [/IMAGE PATH]` + `[IMAGE EX] path_idx frame_idx` tables.
-pub fn parse_text_ani(text: &str) -> Option<AniData> {
-    let mut is_loop = true;
-    let mut image_paths: Vec<String> = Vec::new();
-    let mut frames: Vec<AniFrame> = Vec::new();
-    let mut cur_frame: Option<AniFrame> = None;
-    let mut pending_tag: Option<String> = None;
-    let mut pending_vals: Vec<AniToken> = Vec::new();
+// Both text and compiled scripts feed the same section semantics. A tag
+// starts a new section even when its name or values are not used for preview.
+struct AniSections {
+    data: AniData,
+    image_paths: Vec<String>,
+    tag: String,
+    values: Vec<AniToken>,
+}
 
-    let flush_pending = |tag_opt: &mut Option<String>,
-                         vals: &mut Vec<AniToken>,
-                         cur: &mut Option<AniFrame>,
-                         image_paths: &mut Vec<String>,
-                         is_loop: &mut bool| {
-        let Some(tag) = tag_opt.take() else {
-            vals.clear();
-            return;
-        };
-        let upper = tag.to_ascii_uppercase();
-        if upper == "LOOP" {
-            if let Some(v) = vals.first().and_then(|s| s.text.parse::<i32>().ok()) {
-                *is_loop = v != 0;
-            }
-        } else if upper == "IMAGE PATH" {
-            for tok in vals.iter() {
-                if !tok.quoted && tok.text.starts_with("[/") && tok.text.ends_with(']') {
-                    continue;
-                }
-                let cleaned = clean_ani_path(&tok.text);
-                if tok.quoted || !cleaned.is_empty() {
-                    image_paths.push(cleaned);
-                }
-            }
-        } else if let Some(frame) = cur.as_mut() {
-            apply_text_ani_tag(frame, &upper, vals, image_paths);
+impl AniSections {
+    fn new() -> Self {
+        Self {
+            data: AniData {
+                is_binary: false,
+                is_loop: true,
+                frames: Vec::new(),
+            },
+            image_paths: Vec::new(),
+            tag: String::new(),
+            values: Vec::new(),
         }
-        vals.clear();
-    };
+    }
 
+    fn start(&mut self, tag: &str) {
+        self.flush();
+        self.tag.push_str(tag);
+        self.tag.make_ascii_uppercase();
+        if let Some(id) = self.tag.strip_prefix("FRAME")
+            && !id.is_empty()
+            && id.bytes().all(|c| c.is_ascii_digit())
+        {
+            self.data.frames.push(AniFrame::default());
+            self.tag.clear();
+        }
+    }
+
+    fn flush(&mut self) {
+        match self.tag.as_str() {
+            "LOOP" => {
+                if let Some(v) = self.values.first().and_then(|s| s.text.parse::<i32>().ok()) {
+                    self.data.is_loop = v != 0;
+                }
+            }
+            "IMAGE PATH" => {
+                for tok in &self.values {
+                    if !tok.quoted && tok.text.starts_with("[/") && tok.text.ends_with(']') {
+                        continue;
+                    }
+                    let cleaned = clean_ani_path(&tok.text);
+                    if tok.quoted || !cleaned.is_empty() {
+                        self.image_paths.push(cleaned);
+                    }
+                }
+            }
+            tag => {
+                if let Some(frame) = self.data.frames.last_mut() {
+                    apply_text_ani_tag(frame, tag, &self.values, &mut self.image_paths);
+                }
+            }
+        }
+        self.tag.clear();
+        self.values.clear();
+    }
+
+    fn finish(mut self) -> Option<AniData> {
+        self.flush();
+        (!self.data.frames.is_empty()).then_some(self.data)
+    }
+}
+
+/// Parses plain-text or Classic/NKPI-decompiled `.ani` script text.
+pub fn parse_text_ani(text: &str) -> Option<AniData> {
+    let mut sections = AniSections::new();
     for raw_line in text.lines() {
         let mut line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
         while let Some(rest) = strip_leading_closing_tag(line) {
-            flush_pending(
-                &mut pending_tag,
-                &mut pending_vals,
-                &mut cur_frame,
-                &mut image_paths,
-                &mut is_loop,
-            );
+            sections.flush();
             line = rest;
         }
-        if line.is_empty() {
+        if let Some((tag, rest)) = split_leading_tag(line) {
+            sections.start(tag);
+            line = rest;
+        }
+        if !sections.tag.is_empty() && !line.is_empty() {
+            push_ani_tokens(line, &mut sections.values);
+        }
+    }
+    sections.finish()
+}
+
+/// Read the stored operands directly. The editable projection includes typed
+/// escapes and the token view includes comments; neither is plain ANI text.
+pub(crate) fn parse_nkpi_ani(raw: &[u8], resolve: impl Fn(i32) -> String) -> Option<AniData> {
+    use crate::core::archive::nkpi::decompiler::{combine_i64, split_token_stream};
+    let (_, tokens) = split_token_stream(raw)?;
+    let mut tokens = tokens.iter();
+    let mut sections = AniSections::new();
+    let mut labels = HashMap::new();
+    while let Some(&[op, bytes @ ..]) = tokens.next() {
+        let v = i32::from_le_bytes(bytes);
+        if matches!(op, 3 | 4) {
+            let label = labels.entry(v).or_insert_with(|| resolve(v));
+            if let Some((tag, _)) = split_leading_tag(label) {
+                sections.start(tag);
+            } else {
+                sections.flush();
+            }
             continue;
         }
-        if let Some((tag, rest)) = split_leading_tag(line) {
-            flush_pending(
-                &mut pending_tag,
-                &mut pending_vals,
-                &mut cur_frame,
-                &mut image_paths,
-                &mut is_loop,
-            );
-            let upper = tag.to_ascii_uppercase();
-            if upper.starts_with("FRAME")
-                && upper.len() > 5
-                && upper[5..].chars().all(|c| c.is_ascii_digit())
-            {
-                if let Some(prev) = cur_frame.take() {
-                    frames.push(prev);
-                }
-                cur_frame = Some(AniFrame::default());
-                continue;
-            }
-            pending_tag = Some(upper);
-            if !rest.is_empty() {
-                push_ani_tokens(rest, &mut pending_vals);
-            }
-        } else if pending_tag.is_some() {
-            push_ani_tokens(line, &mut pending_vals);
+        if sections.tag.is_empty() {
+            continue;
         }
+        let text = match op {
+            0 | 1 => v.to_string(),
+            2 => f32::from_bits(v as u32).to_string(),
+            5..=8 => resolve(v),
+            9 => {
+                let &[9, lo @ ..] = tokens.next()? else {
+                    return None;
+                };
+                combine_i64(v, i32::from_le_bytes(lo)).to_string()
+            }
+            10 => format!("{{{}}}", resolve(v)),
+            _ => return None,
+        };
+        sections.values.push(AniToken {
+            text,
+            quoted: matches!(op, 5 | 6),
+        });
     }
-
-    flush_pending(
-        &mut pending_tag,
-        &mut pending_vals,
-        &mut cur_frame,
-        &mut image_paths,
-        &mut is_loop,
-    );
-    if let Some(last) = cur_frame.take() {
-        frames.push(last);
-    }
-
-    if frames.is_empty() {
-        return None;
-    }
-    Some(AniData {
-        is_binary: false,
-        is_loop,
-        frames,
-    })
+    sections.finish()
 }
 
 /// Keep a loop prefix rather than thrashing an LRU on long, cyclic scans.
@@ -1197,6 +1221,53 @@ mod playback_tests {
             "Monster/Ancient_infinited/GhostTrain/hardcore.img"
         );
         assert_eq!(ani.frames[1].frame_index, 19);
+    }
+
+    #[test]
+    fn typed_ani_operands_match_plain_preview_with_and_without_magic() {
+        let names = [
+            "[LOOP]",
+            "[IMAGE PATH]",
+            "sprite/a b.img",
+            "[/IMAGE PATH]",
+            "[FRAME000]",
+            "[IMAGE EX]",
+            "[DELAY]",
+            "[IMAGE RATE]",
+            "[FRAME001]",
+            "[IMAGE]",
+        ];
+        let mut raw = Vec::new();
+        for (op, v) in [
+            (3, 0i32),
+            (1, 0),
+            (3, 1),
+            (6, 2),
+            (4, 3),
+            (3, 4),
+            (3, 5),
+            (0, 0),
+            (1, 2),
+            (3, 6),
+            (9, 0),
+            (9, 80),
+            (3, 7),
+            (2, 1.5f32.to_bits() as i32),
+            (0, 1),
+            (3, 8),
+            (3, 9),
+            (5, 2),
+            (0, 4),
+        ] {
+            raw.push(op);
+            raw.extend(v.to_le_bytes());
+        }
+        let expected = parse_text_ani("[LOOP] 0\n[IMAGE PATH]\n`sprite/a b.img`\n[/IMAGE PATH]\n[FRAME000]\n[IMAGE EX] 0 2\n[DELAY] 80\n[IMAGE RATE] 1.5 1\n[FRAME001]\n[IMAGE] `sprite/a b.img` 4").unwrap();
+        for bytes in [raw.clone(), [vec![0xb0, 0xd0], raw].concat()] {
+            let actual = super::parse_nkpi_ani(&bytes, |id| names[id as usize].into()).unwrap();
+            assert_eq!(actual.frames, expected.frames);
+            assert_eq!(actual.is_loop, expected.is_loop);
+        }
     }
 
     #[test]

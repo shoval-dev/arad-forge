@@ -13,7 +13,7 @@ use super::{
     Cancellation, Changes, Content, MAX_EDITOR_BYTES, Plan, Rendered, Source, editable, read_entry,
 };
 use crate::core::{
-    archive::render::is_text_like_ext,
+    archive::{DecompileMode, render::is_text_like_ext},
     catalog::dict::is_plain_script_ext,
     media::ani::{read_ani_import, same_ani_text},
 };
@@ -98,7 +98,17 @@ fn push_existing_import(
     path: &str,
     bytes: Vec<u8>,
 ) -> Result<(), String> {
-    let entry = read_entry(source, path)?;
+    // Choose the baseline before rendering: a large token dump can exceed
+    // the editor limit even when the compatible script fits comfortably.
+    let mode = if source.entry_nkpi_data_type(path) == Some(1)
+        && std::str::from_utf8(&bytes)
+            .is_ok_and(|s| has_pvf_file_header(s.trim_start_matches('\u{feff}')))
+    {
+        DecompileMode::Compatible
+    } else {
+        DecompileMode::NkpiTokens
+    };
+    let entry = super::read_entry_with_mode(source, path, mode)?;
     let content = if let Some(before) = entry.rendered.compiled_ani_text() {
         if bytes == entry.raw {
             return Ok(());
@@ -127,6 +137,11 @@ fn push_existing_import(
             stripped.to_owned()
         } else {
             raw_text
+        };
+        let text = if entry.is_script_editable && text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text
         };
         if text == before {
             return Ok(());

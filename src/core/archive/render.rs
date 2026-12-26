@@ -554,7 +554,12 @@ fn render_nkpi_or_protected(
             notes: Vec::new(),
         });
     }
-    if is_token_script && mode == DecompileMode::Compatible {
+    // An empty type-1 stream has no structured preview. Keep its script
+    // identity for export and explicit import after deleting the last tag.
+    let empty_script = data_type == Some(1)
+        && data.len() <= 2
+        && split_token_stream(data).is_some_and(|(_, tokens)| tokens.is_empty());
+    if is_token_script && (mode == DecompileMode::Compatible || empty_script) {
         if let Some(limited) = nkpi_script_preview_limit(data) {
             return limited;
         }

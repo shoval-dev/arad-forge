@@ -244,37 +244,30 @@ enum CompiledItem {
     Interned(u8, usize),
 }
 
-struct PendingInterns {
-    unique: Vec<String>,
+// Borrow unescaped literals from the input. Slot order is first occurrence,
+// never hash iteration order, so errors still point to the correct source line.
+#[derive(Default)]
+struct PendingInterns<'a> {
     first_line: Vec<usize>,
-    map: HashMap<String, usize>,
+    map: HashMap<Cow<'a, str>, usize>,
 }
 
-impl PendingInterns {
-    fn new() -> Self {
-        Self {
-            unique: Vec::new(),
-            first_line: Vec::new(),
-            map: HashMap::new(),
-        }
-    }
-
-    fn push(&mut self, text: String, line_no: usize) -> usize {
-        if let Some(&idx) = self.map.get(&text) {
-            return idx;
-        }
-        let idx = self.unique.len();
-        self.map.insert(text.clone(), idx);
-        self.unique.push(text);
-        self.first_line.push(line_no);
-        idx
+impl<'a> PendingInterns<'a> {
+    fn push(&mut self, text: impl Into<Cow<'a, str>>, line_no: usize) -> usize {
+        *self.map.entry(text.into()).or_insert_with(|| {
+            self.first_line.push(line_no);
+            self.first_line.len() - 1
+        })
     }
 
     fn resolve_all(&self, pool: &mut impl NkpiMutablePool) -> Result<Vec<i32>, (usize, String)> {
-        if self.unique.is_empty() {
+        if self.map.is_empty() {
             return Ok(Vec::new());
         }
-        let refs: Vec<&str> = self.unique.iter().map(String::as_str).collect();
+        let mut refs = vec![""; self.map.len()];
+        for (text, &slot) in &self.map {
+            refs[slot] = text.as_ref();
+        }
         pool.intern_batch(&refs)
             .map_err(|(idx, msg)| (self.first_line[idx], msg))
     }
@@ -311,7 +304,7 @@ pub fn compile_tokens_with_intern(
         _ => return Err((0, "缺少 NKPI token 文件头".into())),
     };
     let mut items: Vec<CompiledItem> = Vec::new();
-    let mut interns = PendingInterns::new();
+    let mut interns = PendingInterns::default();
     let mut pending_i64_line: Option<usize> = None;
     for (line_no, raw_line) in lines {
         let line = strip_token_line_comment(raw_line).trim();
@@ -363,7 +356,7 @@ pub fn compile_tokens_with_intern(
                 .strip_prefix('`')
                 .and_then(|t| t.strip_suffix('`'))
                 .ok_or_else(|| (line_no, "未闭合的反引号字符串".to_owned()))?;
-            let slot = interns.push(inner.to_owned(), line_no);
+            let slot = interns.push(inner, line_no);
             items.push(CompiledItem::Interned(op, slot));
             continue;
         }
@@ -480,8 +473,6 @@ fn looks_like_typed_expr(expr: &str) -> bool {
 pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -> Option<String> {
     let (_, raw_tokens) = split_token_stream(data)?;
     let mut resolve_cache: HashMap<i32, String> = HashMap::new();
-    let mut cached =
-        |k: i32| -> String { resolve_cache.entry(k).or_insert_with(|| resolve(k)).clone() };
 
     let mut out = String::from("#PVF_File\n");
     let mut i = 0usize;
@@ -489,37 +480,33 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
     while i < raw_tokens.len() {
         let [op, b0, b1, b2, b3] = raw_tokens[i];
         let val = i32::from_le_bytes([b0, b1, b2, b3]);
+        let literal = match op {
+            3..=8 | 10 => resolve_cache
+                .entry(val)
+                .or_insert_with(|| resolve(val))
+                .as_str(),
+            _ => "",
+        };
         match op {
-            3 => {
-                let label = cached(val);
+            3 | 4 => {
+                let label = literal;
                 if !at_line_start {
                     out.push('\n');
                 }
                 if !label.starts_with("[/") && out.len() > "#PVF_File\n".len() {
                     out.push('\n');
                 }
-                let raw_ok = label.starts_with('[')
+                let raw_ok = op == 3
+                    && label.starts_with('[')
                     && label.ends_with(']')
                     && !label.contains(['\r', '\n', '\0'])
                     && !label[1..label.len() - 1].contains(']');
                 if raw_ok {
-                    out.push_str(&label);
+                    out.push_str(label);
                 } else {
-                    let _ = write!(out, "{{3=`{}`}}", escape_typed_backtick(&label));
+                    let _ = write!(out, "{{{op}=`{}`}}", escape_typed_backtick(label));
                 }
                 out.push('\n');
-                at_line_start = true;
-                i += 1;
-            }
-            4 => {
-                let label = cached(val);
-                if !at_line_start {
-                    out.push('\n');
-                }
-                if !label.starts_with("[/") && out.len() > "#PVF_File\n".len() {
-                    out.push('\n');
-                }
-                let _ = writeln!(out, "{{4=`{}`}}", escape_typed_backtick(&label));
                 at_line_start = true;
                 i += 1;
             }
@@ -541,11 +528,7 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
                 if !f.is_finite() {
                     let _ = write!(out, "{{2={val}}}");
                 } else {
-                    let mut f_str = format_float(f);
-                    if !f_str.contains('.') && !f_str.contains('e') && !f_str.contains('E') {
-                        f_str.push_str(".0");
-                    }
-                    out.push_str(&f_str);
+                    out.push_str(&format_float(f));
                 }
                 at_line_start = false;
                 i += 1;
@@ -554,9 +537,9 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
                 if !at_line_start {
                     out.push('\n');
                 }
-                let s = cached(val);
+                let s = literal;
                 if s.contains(['`', '\r', '\0']) || (s.starts_with('[') && s.ends_with(']')) {
-                    let _ = writeln!(out, "\t{{5=`{}`}}", escape_typed_backtick(&s));
+                    let _ = writeln!(out, "\t{{5=`{}`}}", escape_typed_backtick(s));
                 } else {
                     let _ = writeln!(out, "\t`{s}`");
                 }
@@ -567,9 +550,9 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
                 if !at_line_start {
                     out.push('\n');
                 }
-                let s = cached(val);
+                let s = literal;
                 if s.contains(['`', '\r', '\0']) || !(s.starts_with('[') && s.ends_with(']')) {
-                    let _ = writeln!(out, "\t{{6=`{}`}}", escape_typed_backtick(&s));
+                    let _ = writeln!(out, "\t{{6=`{}`}}", escape_typed_backtick(s));
                 } else {
                     let _ = writeln!(out, "\t`{s}`");
                 }
@@ -580,15 +563,15 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
                 if !at_line_start {
                     out.push('\n');
                 }
-                let s = cached(val);
+                let s = literal;
                 let needs_wrap = s.is_empty()
                     || s.bytes().any(|b| {
                         b.is_ascii_whitespace() || matches!(b, b'[' | b'`' | b'{' | b'<' | b'\0')
                     })
                     || s.contains("//")
-                    || would_parse_as_nkpi_number(&s);
+                    || would_parse_as_nkpi_number(s);
                 if needs_wrap {
-                    let _ = writeln!(out, "\t{{7=`{}`}}", escape_typed_backtick(&s));
+                    let _ = writeln!(out, "\t{{7=`{}`}}", escape_typed_backtick(s));
                 } else {
                     let _ = writeln!(out, "\t{s}");
                 }
@@ -599,7 +582,7 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
                 if !at_line_start {
                     out.push('\n');
                 }
-                let s = cached(val);
+                let s = literal;
                 let raw_ok = s.starts_with('<')
                     && s.ends_with('>')
                     && !s.contains(['\r', '\n', '\0'])
@@ -607,7 +590,7 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
                 if raw_ok {
                     let _ = writeln!(out, "\t{s}");
                 } else {
-                    let _ = writeln!(out, "\t{{8=`{}`}}", escape_typed_backtick(&s));
+                    let _ = writeln!(out, "\t{{8=`{}`}}", escape_typed_backtick(s));
                 }
                 at_line_start = true;
                 i += 1;
@@ -628,9 +611,9 @@ pub fn decompile_compatible_nkpi(data: &[u8], resolve: impl Fn(i32) -> String) -
                 if !at_line_start {
                     out.push('\n');
                 }
-                let s = cached(val);
-                if s.contains(['{', '}', '\r', '\n', '\0']) || looks_like_typed_expr(&s) {
-                    let _ = writeln!(out, "\t{{10=`{}`}}", escape_typed_backtick(&s));
+                let s = literal;
+                if s.contains(['{', '}', '\r', '\n', '\0']) || looks_like_typed_expr(s) {
+                    let _ = writeln!(out, "\t{{10=`{}`}}", escape_typed_backtick(s));
                 } else {
                     let _ = writeln!(out, "\t{{{s}}}");
                 }
@@ -691,7 +674,7 @@ pub fn compile_compatible_nkpi_with_pool(
         Vec::new()
     };
     let mut items: Vec<CompiledItem> = Vec::new();
-    let mut interns = PendingInterns::new();
+    let mut interns = PendingInterns::default();
     let rest = &text[header_end..];
     let bytes = rest.as_bytes();
     let mut i = 0usize;
@@ -733,7 +716,7 @@ pub fn compile_compatible_nkpi_with_pool(
                 } else {
                     5u8
                 };
-                let slot = interns.push(content.to_owned(), start_line);
+                let slot = interns.push(content, start_line);
                 items.push(CompiledItem::Interned(op, slot));
             }
             b'[' => {
@@ -746,7 +729,7 @@ pub fn compile_compatible_nkpi_with_pool(
                 }
                 i += 1;
                 let tag = &rest[start..i];
-                let slot = interns.push(tag.to_owned(), start_line);
+                let slot = interns.push(tag, start_line);
                 items.push(CompiledItem::Interned(3, slot));
             }
             b'{' => {
@@ -819,7 +802,7 @@ pub fn compile_compatible_nkpi_with_pool(
                     {
                         items.push(CompiledItem::Raw(typed_op, raw_val));
                     } else {
-                        let slot = interns.push(expr.to_owned(), start_line);
+                        let slot = interns.push(expr, start_line);
                         items.push(CompiledItem::Interned(10, slot));
                     }
                 }
@@ -834,7 +817,7 @@ pub fn compile_compatible_nkpi_with_pool(
                 }
                 i += 1;
                 let link = &rest[start..i];
-                let slot = interns.push(link.to_owned(), start_line);
+                let slot = interns.push(link, start_line);
                 items.push(CompiledItem::Interned(8, slot));
             }
             _ => {
@@ -868,7 +851,7 @@ pub fn compile_compatible_nkpi_with_pool(
                     items.push(CompiledItem::Raw(9, hi));
                     items.push(CompiledItem::Raw(9, lo));
                 } else {
-                    let slot = interns.push(tok.to_owned(), start_line);
+                    let slot = interns.push(tok, start_line);
                     items.push(CompiledItem::Interned(7, slot));
                 }
             }

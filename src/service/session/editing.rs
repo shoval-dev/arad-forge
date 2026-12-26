@@ -24,7 +24,10 @@ use super::super::history::{
 };
 use super::WorkspaceSession;
 use super::annotations::invalidate_file_names;
-use super::nkpi_tree::{nkpi_affects_linked_names, nkpi_tree_mut};
+use super::nkpi_tree::{
+    NkpiTreePack, has_nkpi_tokens_header, has_pvf_file_header, nkpi_affects_linked_names,
+    nkpi_tree_mut,
+};
 
 /// Content prepared for the interactive code editor after refreshing/selecting a file.
 pub struct LoadedDocument {
@@ -124,6 +127,43 @@ fn compile_nkpi_for_mode(
     } else {
         compile_tokens_with_intern(text, pool)
     }
+}
+
+enum ScriptWrite {
+    Unchanged,
+    Saved(Vec<u8>, Option<WidePoolDelta>),
+    CompileFailed(usize, String),
+    WriteFailed(String),
+}
+
+// Both solid formats have the same pool transaction. Editing an existing
+// script does not require the separate directory-editing capability.
+fn write_nkpi_script(
+    archive: &mut (impl NkpiTreePack + NkpiMutablePool),
+    path: &str,
+    before: &[u8],
+    mode: DecompileMode,
+    text: &str,
+) -> ScriptWrite {
+    let base = archive.pool_w_len();
+    archive.prewarm_intern_from_script(before);
+    let has_magic = split_token_stream(before).is_some_and(|(magic, _)| magic);
+    let result = match compile_nkpi_for_mode(mode, text, has_magic, archive) {
+        Err((line, message)) => ScriptWrite::CompileFailed(line, message),
+        Ok(bytes) if bytes == before => ScriptWrite::Unchanged,
+        Ok(bytes) => match archive.write_file_by_path(path, &bytes) {
+            Err(message) => ScriptWrite::WriteFailed(message),
+            Ok(()) => {
+                let delta = (archive.pool_w_len() > base).then(|| WidePoolDelta {
+                    base_len: base,
+                    added_bytes: archive.pool_w_tail(base),
+                });
+                return ScriptWrite::Saved(bytes, delta);
+            }
+        },
+    };
+    archive.rollback_wide_pool(base);
+    result
 }
 
 pub(super) fn encode_editor_text(
@@ -273,7 +313,17 @@ impl WorkspaceSession {
     }
 
     pub fn apply_edit(&mut self, current_text: &str) -> EditOutcome {
-        if !self.is_editable_file() {
+        self.apply_edit_in_mode(current_text, None)
+    }
+
+    fn apply_edit_in_mode(
+        &mut self,
+        current_text: &str,
+        import_mode: Option<DecompileMode>,
+    ) -> EditOutcome {
+        let mode = import_mode.unwrap_or(self.decompile_mode);
+        let cross_mode = self.source_is_nkpi && mode != self.decompile_mode;
+        if !self.is_editable_file() && !cross_mode {
             return EditOutcome::NotEditable;
         }
         let Some(path) = self.selected_path.clone() else {
@@ -283,13 +333,32 @@ impl WorkspaceSession {
             return EditOutcome::NotEditable;
         };
 
-        let shown = self.current_rendered_text();
         let mut guard = src_arc.write().unwrap_or_else(|e| e.into_inner());
         if guard.read_file(&path) != self.selected_raw {
             return EditOutcome::EncodeFailed {
                 toast: "条目已修改，请重新载入后再应用".into(),
             };
         }
+        // Explicit imports can use another reversible dialect, even when the
+        // current tab is a read-only preview. Never compile preview text.
+        let baseline;
+        let shown = if cross_mode {
+            if !guard.can_edit() || guard.entry_nkpi_data_type(&path) != Some(1) {
+                return EditOutcome::NotEditable;
+            }
+            let Rendered::Script { text, .. } =
+                guard.render_bytes(&path, &self.selected_raw, mode, false)
+            else {
+                return EditOutcome::NotEditable;
+            };
+            if text.len() > super::MAX_EDITOR_BYTES {
+                return EditOutcome::NotEditable;
+            }
+            baseline = text;
+            baseline.as_str()
+        } else {
+            self.current_rendered_text()
+        };
         if shown == current_text {
             drop(guard);
             self.compile_errors.clear();
@@ -349,82 +418,25 @@ impl WorkspaceSession {
         }
 
         if matches!(&*guard, Source::Nkpi(_) | Source::Protected(_)) {
-            let has_magic = split_token_stream(&before_bytes).is_some_and(|(magic, _)| magic);
-            let mode = self.decompile_mode;
-            let compiled = match &mut *guard {
-                Source::Nkpi(archive) => {
-                    let saved_len = archive.pool_w().len();
-                    archive.prewarm_intern_from_script(&before_bytes);
-                    let res = compile_nkpi_for_mode(mode, current_text, has_magic, archive);
-                    match res {
-                        Ok(bytes) if bytes == before_bytes => {
-                            archive.rollback_wide_pool(saved_len);
-                            drop(guard);
-                            self.compile_errors.clear();
-                            return EditOutcome::Applied {
-                                toast: "没有字节变更".into(),
-                                reloaded: self.refresh_selected_file(),
-                            };
-                        }
-                        Ok(bytes) => match archive.write_file_by_path(&path, &bytes) {
-                            Ok(()) => {
-                                let delta =
-                                    (archive.pool_w().len() > saved_len).then(|| WidePoolDelta {
-                                        base_len: saved_len,
-                                        added_bytes: archive.pool_w().slice_tail_to_vec(saved_len),
-                                    });
-                                Ok((bytes, delta))
-                            }
-                            Err(toast) => {
-                                archive.rollback_wide_pool(saved_len);
-                                return EditOutcome::EncodeFailed { toast };
-                            }
-                        },
-                        Err(err) => {
-                            archive.rollback_wide_pool(saved_len);
-                            Err(err)
-                        }
-                    }
-                }
-                Source::Protected(archive) => {
-                    let saved_len = archive.pool_w().len();
-                    archive.prewarm_intern_from_script(&before_bytes);
-                    let res = compile_nkpi_for_mode(mode, current_text, has_magic, archive);
-                    match res {
-                        Ok(bytes) if bytes == before_bytes => {
-                            archive.rollback_wide_pool(saved_len);
-                            drop(guard);
-                            self.compile_errors.clear();
-                            return EditOutcome::Applied {
-                                toast: "没有字节变更".into(),
-                                reloaded: self.refresh_selected_file(),
-                            };
-                        }
-                        Ok(bytes) => match archive.write_file_by_path(&path, &bytes) {
-                            Ok(()) => {
-                                let delta =
-                                    (archive.pool_w().len() > saved_len).then(|| WidePoolDelta {
-                                        base_len: saved_len,
-                                        added_bytes: archive.pool_w().slice_tail_to_vec(saved_len),
-                                    });
-                                Ok((bytes, delta))
-                            }
-                            Err(toast) => {
-                                archive.rollback_wide_pool(saved_len);
-                                return EditOutcome::EncodeFailed { toast };
-                            }
-                        },
-                        Err(err) => {
-                            archive.rollback_wide_pool(saved_len);
-                            Err(err)
-                        }
-                    }
+            let result = match &mut *guard {
+                Source::Nkpi(a) => write_nkpi_script(a, &path, &before_bytes, mode, current_text),
+                Source::Protected(a) => {
+                    write_nkpi_script(a, &path, &before_bytes, mode, current_text)
                 }
                 _ => unreachable!(),
             };
-            let (compiled, wide_delta) = match compiled {
-                Ok(pair) => pair,
-                Err((line, message)) => {
+            drop(guard);
+            let (compiled, wide_delta) = match result {
+                ScriptWrite::Saved(bytes, delta) => (bytes, delta),
+                ScriptWrite::Unchanged => {
+                    self.compile_errors.clear();
+                    return EditOutcome::Applied {
+                        toast: "没有字节变更".into(),
+                        reloaded: self.refresh_selected_file(),
+                    };
+                }
+                ScriptWrite::WriteFailed(toast) => return EditOutcome::EncodeFailed { toast },
+                ScriptWrite::CompileFailed(line, message) => {
                     self.compile_errors = vec![(line + 1, message.clone())];
                     return EditOutcome::CompileFailed {
                         toast: message.clone(),
@@ -432,7 +444,6 @@ impl WorkspaceSession {
                     };
                 }
             };
-            drop(guard);
             self.history.push(
                 path.clone(),
                 HistoryKind::ScriptEdit,
@@ -1196,10 +1207,61 @@ impl WorkspaceSession {
     ) -> Result<(String, Option<LoadedDocument>), String> {
         let inner = self.selected_path.clone().ok_or("未选择目标文件")?;
         let src_arc = self.source.as_ref().ok_or("未打开封包")?;
-        let bytes = std::fs::read(path_on_disk).map_err(|e| {
+        let script = matches!(self.rendered, Some(Rendered::Script { .. }));
+        let bytes = if script {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path_on_disk)
+                .and_then(|f| {
+                    f.take(super::MAX_EDITOR_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                })
+                .map(|_| bytes)
+        } else {
+            std::fs::read(path_on_disk)
+        }
+        .map_err(|e| {
             self.logs.push(format!("[错误] 读取导入文件失败: {e}"));
             format!("导入失败: {e}")
         })?;
+        // UTF-8 script exports are not raw token bytes. Reuse the editor's
+        // stale-selection check, pool rollback and history bookkeeping.
+        if script && bytes.len() > super::MAX_EDITOR_BYTES {
+            return Err("导入脚本超过 16 MiB".into());
+        }
+        if script && let Ok(text) = std::str::from_utf8(&bytes) {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            let mode = if has_pvf_file_header(text) {
+                Some(DecompileMode::Compatible)
+            } else if self.source_is_nkpi && has_nkpi_tokens_header(text) {
+                Some(DecompileMode::NkpiTokens)
+            } else {
+                None
+            };
+            if let Some(mode) = mode {
+                let normalized;
+                let text = if text.contains("\r\n") {
+                    normalized = text.replace("\r\n", "\n");
+                    normalized.as_str()
+                } else {
+                    text
+                };
+                return match self.apply_edit_in_mode(text, Some(mode)) {
+                    EditOutcome::Applied { toast, reloaded } => Ok((toast, reloaded)),
+                    EditOutcome::NotEditable => {
+                        Err("脚本只读，请检查封包或切换至「编辑脚本」".into())
+                    }
+                    EditOutcome::CompileFailed { toast, .. }
+                    | EditOutcome::EncodeFailed { toast } => Err(toast),
+                };
+            }
+        }
+        if script
+            && self.source_is_classic
+            && !crate::core::catalog::dict::is_classic_script_magic(&bytes)
+        {
+            return Err("编译脚本需要带 #PVF_File 文件头的 UTF-8 文本或原始编译脚本".into());
+        }
         let compiled_ani = self.rendered.as_ref().and_then(Rendered::compiled_ani_text);
         let bytes = if let Some(before) = compiled_ani
             && bytes != self.selected_raw
@@ -1219,8 +1281,7 @@ impl WorkspaceSession {
         if before_bytes != self.selected_raw {
             return Err("条目已修改，请重新载入后再导入".into());
         }
-        let Some(bytes) = bytes.filter(|bytes| compiled_ani.is_none() || bytes != &before_bytes)
-        else {
+        let Some(bytes) = bytes.filter(|bytes| bytes != &before_bytes) else {
             drop(guard);
             return Ok(("文件内容未变更".into(), self.refresh_selected_file()));
         };
@@ -1250,6 +1311,24 @@ impl WorkspaceSession {
 
         let source = self.source_path();
         let text = match &self.rendered {
+            Some(Rendered::Script { .. })
+                if self.source_is_nkpi && self.decompile_mode == DecompileMode::Structured =>
+            {
+                // A structured preview can lose opcode types and resolve links.
+                let guard = self
+                    .source
+                    .as_ref()
+                    .ok_or("未打开封包")?
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let path = self.selected_path.as_deref().ok_or("未选择目标文件")?;
+                let Rendered::Script { text, .. } =
+                    guard.render_bytes(path, &self.selected_raw, DecompileMode::Compatible, false)
+                else {
+                    return Err("无法导出可回编脚本".into());
+                };
+                Some(Cow::Owned(text.replace('\n', "\r\n")))
+            }
             Some(Rendered::Script { text, .. }) => {
                 Some(Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n")))
             }

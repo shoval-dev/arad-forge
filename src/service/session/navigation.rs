@@ -8,10 +8,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[cfg(feature = "gui")]
 use crate::core::archive::render_plain_text_while;
-use crate::core::archive::{Rendered, RowKind, Source, TreeRow, npk::normalize_img_path};
+use crate::core::archive::{
+    DecompileMode, Rendered, RowKind, Source, TreeRow, npk::normalize_img_path,
+};
 #[cfg(feature = "gui")]
 use crate::core::catalog::dict::is_classic_script_magic;
-use crate::core::media::parse_ani;
+use crate::core::media::{ani::parse_nkpi_ani, parse_ani};
 use crate::core::script::{
     lst::resolve_lst_reference,
     paths::{ArchiveLink, resolve_ref_with_fallback},
@@ -351,42 +353,27 @@ impl WorkspaceSession {
             && (matches!(&*guard, Source::Classic(_))
                 || matches!(
                     self.decompile_mode,
-                    crate::core::archive::DecompileMode::NkpiTokens
-                        | crate::core::archive::DecompileMode::Compatible
-                ) && matches!(
-                    &*guard,
-                    Source::Nkpi(arc) if arc.find(&path).is_some_and(|entry| entry.data_type == 1)
-                )
-                || matches!(
-                    self.decompile_mode,
-                    crate::core::archive::DecompileMode::NkpiTokens
-                        | crate::core::archive::DecompileMode::Compatible
-                ) && matches!(
-                    &*guard,
-                    Source::Protected(arc) if arc.find(&path).is_some_and(|rec| rec.data_type == 1)
-                ));
+                    DecompileMode::NkpiTokens | DecompileMode::Compatible
+                ) && guard.entry_nkpi_data_type(&path) == Some(1));
+        let parsed_ani = if !path.ends_with(".ani") {
+            None
+        } else if self.source_is_nkpi && matches!(rendered, Rendered::Script { .. }) {
+            match &*guard {
+                Source::Nkpi(a) => parse_nkpi_ani(&raw, |id| a.resolve_string(id)),
+                Source::Protected(a) => parse_nkpi_ani(&raw, |id| a.resolve_string(id)),
+                _ => None,
+            }
+        } else {
+            let text = match &rendered {
+                Rendered::Script { text, .. } | Rendered::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            };
+            parse_ani(&raw, text)
+        };
         drop(guard);
-
         self.selected_raw = raw;
         self.selected_info = info;
-        let rendered_text_opt = match &rendered {
-            Rendered::Script { text, .. } | Rendered::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        };
         let parsed_img = MediaPreviewService::parse_img_blob(&self.selected_raw);
-        let parsed_ani = if path.ends_with(".ani") {
-            parse_ani(&self.selected_raw, rendered_text_opt).or_else(|| {
-                let guard = self
-                    .source
-                    .as_ref()?
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                let (raw, text) = super::WorkspaceSession::animation_input(&guard, &path);
-                parse_ani(&raw, text.as_deref())
-            })
-        } else {
-            None
-        };
         let ani_rendered = parsed_ani
             .as_ref()
             .and_then(|ani| self.media.render_ani_for_viewer(ani));

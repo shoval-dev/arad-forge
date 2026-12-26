@@ -29,7 +29,7 @@ use rayon::prelude::*;
 
 use super::{
     BatchFileEdit, FileOpKind, MAX_EDITOR_BYTES, RenderedEntry, WorkspaceSession,
-    ai::{PreparedAiBatch, PreparedRawInput, PreparedTextInput},
+    ai::{BatchInput, PreparedAiBatch, PreparedRawInput, PreparedTextInput},
     editing::encode_editor_text,
 };
 use crate::core::{
@@ -289,7 +289,7 @@ impl Changes {
                 revision,
                 None,
                 &self.text,
-                false,
+                BatchInput::Import,
                 self.raw,
                 || stop.check(),
             )?;
@@ -315,6 +315,14 @@ impl Changes {
 }
 
 fn read_entry(source: &Source, path: &str) -> Result<RenderedEntry, String> {
+    read_entry_with_mode(source, path, DecompileMode::NkpiTokens)
+}
+
+fn read_entry_with_mode(
+    source: &Source,
+    path: &str,
+    nkpi_mode: DecompileMode,
+) -> Result<RenderedEntry, String> {
     // Explorer paths already identify exact entries. Never redirect them by trimming.
     if crate::core::catalog::normalize_rel_path(path) != path {
         return Err(format!("封包路径不规范，无法安全处理：{path}"));
@@ -326,7 +334,7 @@ fn read_entry(source: &Source, path: &str) -> Result<RenderedEntry, String> {
         return Err(format!("{path} 超出单文件 16 MiB 限制"));
     }
     let mode = if matches!(source, Source::Nkpi(_) | Source::Protected(_)) {
-        DecompileMode::NkpiTokens
+        nkpi_mode
     } else {
         DecompileMode::Structured
     };
