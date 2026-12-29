@@ -690,6 +690,7 @@ impl CompactPathIndex {
         let mut subdir_ids = Vec::with_capacity(total_subdirs);
         let mut dir_nodes = Vec::with_capacity(num_dirs);
         let mut files_cursor = 0u32;
+        #[allow(clippy::needless_range_loop)] // `dirs` is also read by id inside
         for dir_id in 0..num_dirs {
             let mut children = std::mem::take(&mut dirs.subdirs[dir_id]);
             let parent_str = dirs.dir_str(dir_id as u32);

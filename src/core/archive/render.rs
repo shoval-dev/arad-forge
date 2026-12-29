@@ -708,7 +708,7 @@ fn format_decoded_note(path_lower: &str, data: &[u8], dec: &DecodedText) -> Opti
             dec.escaped_bytes
         ));
     }
-    if path_lower.ends_with(".str") && crate::core::text::str_profile::has_question_run(data) {
+    if (path_lower.ends_with(".str") || path_lower.ends_with(".etc")) && dec.text.contains("???") {
         parts.push("原文含连续半角问号，切换编码会保留这些字符".into());
     }
     if dec.encodings_used.contains(&TextEncoding::UTF8)

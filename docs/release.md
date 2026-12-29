@@ -14,14 +14,16 @@
 
 在 Windows x64 MSVC 上，`0.1.5` 的默认配置与无 GUI 配置使用与 GPL-3.0 兼容的许可证。CPUI、cpui-icons 和 cpui-render 锁定为 0.4.2，采用 Apache-2.0。部分依赖同时带有其他条款，例如 encoding_rs 的 BSD-3-Clause 声明，以及 Unicode 数据的 Unicode-3.0 声明。多重许可中用 `AND` 连接的条款同时适用。
 
-更新锁文件或发布到其他目标时，重新核对构建和运行依赖。以下命令输出 Windows x64 默认配置和无 GUI 配置的依赖树及许可证表达式。
+更新锁文件或发布到其他目标时，重新核对构建和运行依赖。以下命令输出三个发行目标及 Windows 无 GUI 配置的依赖树和许可证表达式。
 
 ```powershell
 cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build -f '{p} {l}'
 cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build -f '{p} {l}' --no-default-features
+cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build -f '{p} {l}'
+cargo tree --locked --target x86_64-unknown-linux-musl -e normal,build -f '{p} {l}'
 ```
 
-发布 EXE 时，在二进制下载处提供对应源码，并在发布包中附上 GPL 许可证及随二进制分发的依赖所要求的许可和署名。默认构建须保留 CPUI 的 Apache-2.0 许可证和 NOTICE，原生 mimalloc 和 Unicode 数据也应保留各自的许可声明。核对上游原文，Cargo 的许可证字段只提供索引。
+发布二进制时，在下载处提供对应源码，并在发布包中附上 GPL 许可证及随二进制分发的依赖所要求的许可和署名。默认构建须保留 CPUI 的 Apache-2.0 许可证和 NOTICE，原生 mimalloc 和 Unicode 数据也应保留各自的许可声明。Linux 包同时包含 AccessKit UNIX/AT-SPI 和 OpenCC 对照表的许可声明。核对上游原文，Cargo 的许可证字段只提供索引。
 
 ## 源码快照与 Git 历史
 
@@ -38,22 +40,40 @@ python tools/check_privacy.py --staged
 
 ## 构建与验收
 
-推送 `v*` 标签会触发 Windows Release。流程构建 Release EXE，对分发副本执行 `upx --brute --no-lzma --compress-icons=0`，再验证压缩完整性、ZIP 内的许可声明和解包后程序的启动。可在 Actions 手动运行同一流程，先下载 ZIP 验收后再打标签。
+从已合并的提交推送 `v*` 标签会触发 **GUI Release**。流程并行构建 Windows x64 ZIP、Linux GNU x64 和 Linux musl x64 tar.gz。Windows 对分发副本执行 `upx --brute --no-lzma --compress-icons=0` 后验证压缩完整性。三份包都解包检查许可证及 GUI 启动；两个 Linux 包分别在 Ubuntu 和 Alpine 的虚拟 X11 下检查窗口是否可见。全部成功后，先上传到同一个草稿 Release，通过下载比对三个压缩包的 SHA-256，再公开 Release。
 
-发行包文件名保留完整标签，基础版本须与 `Cargo.toml` 中的 `arad-forge` 版本一致。手动运行只上传验证包，不发布 Release；文件名使用包版本和本次构建提交的前 12 位哈希。解压后的程序名始终为 `arad-forge.exe`。
+发行包文件名保留完整标签，基础版本须与 `Cargo.toml` 中的 `arad-forge` 版本一致。也可在 Actions 手动运行同一流程，只上传验证包。在手动构建中，文件名使用包版本和本次构建提交的前 12 位哈希。
 
-| 构建方式 | 下载文件名示例 |
-| --- | --- |
-| 正式版 `v0.1.8` | `arad-forge-windows-x64-v0.1.8.zip` |
-| 热修版 `v0.1.8-hotfix.1` | `arad-forge-windows-x64-v0.1.8-hotfix.1.zip` |
-| 手动验证 | `arad-forge-windows-x64-v0.1.8-0123456789ab.zip` |
+| 构建方式 | Windows x64 | Linux GNU x64 | Linux musl x64 |
+| --- | --- | --- | --- |
+| 正式版 `v0.1.8` | `arad-forge-windows-x64-v0.1.8.zip` | `arad-forge-linux-x64-v0.1.8.tar.gz` | `arad-forge-linux-x64-musl-v0.1.8.tar.gz` |
+| 热修版 `v0.1.8-hotfix.1` | `arad-forge-windows-x64-v0.1.8-hotfix.1.zip` | `arad-forge-linux-x64-v0.1.8-hotfix.1.tar.gz` | `arad-forge-linux-x64-musl-v0.1.8-hotfix.1.tar.gz` |
+| 手动验证 | `arad-forge-windows-x64-v0.1.8-0123456789ab.zip` | `arad-forge-linux-x64-v0.1.8-0123456789ab.tar.gz` | `arad-forge-linux-x64-musl-v0.1.8-0123456789ab.tar.gz` |
 
-“关于”窗口的署名可选。本地构建前可创建已忽略的 `assets/about-author.local.txt`（UTF-8，第一行是作者名，第二行是可选的联系邮箱）。Windows Release 从仓库 Actions 变量 `ARAD_FORGE_ABOUT_AUTHOR` 读取同样的多行文本。未配置时不显示作者行。署名会随 EXE 公开，只填写获准公开的信息。
+Windows 解压后运行 `arad-forge.exe`。Linux 解包后运行 `./arad-forge`。
+
+“关于”窗口的署名可选。本地构建前可创建已忽略的 `assets/about-author.local.txt`（UTF-8，第一行是作者名，第二行是可选的联系邮箱）。GUI Release 从仓库 Actions 变量 `ARAD_FORGE_ABOUT_AUTHOR` 读取同样的多行文本。未配置时不显示作者行。署名会随二进制公开，只填写获准公开的信息。
 
 1. 从审查通过的提交导出源码，在新的临时目录构建。用 `git archive` 导出时会包含全部跟踪文件，先检查快照内容。按[贡献指南](../CONTRIBUTING.md#提交前检查)核对默认和无 GUI 配置。
-2. 在干净的环境运行 `cargo build --locked --release --bin arad-forge`，用 `--version` 和 `--help` 检查版本及入口。检查压缩包清单与最终 EXE 中可见的路径、元数据和字符串。二进制构建使用的编译参数、环境变量和本机工具链配置也可能进入产物。
-3. [生成练习封包](pvf-recovery.md#从零建立并运行实验)，再用最终 EXE 测试编辑、撤销、重做、另存和重开。核对源包、副本和完整性报告，再检查桌面 AI 协助及 [CLI 和 MCP 入口](automation.md#启动后在等什么)。另记需要桌面或音频设备的检查。
+2. 在干净的环境运行 `cargo build --locked --release --bin arad-forge`，用 `--version` 和 `--help` 检查版本及入口。检查压缩包清单与最终二进制中可见的路径、元数据和字符串。二进制构建使用的编译参数、环境变量和本机工具链配置也可能进入产物。
+3. [生成练习封包](pvf-recovery.md#从零建立并运行实验)，再用最终程序测试编辑、撤销、重做、另存和重开。核对源包、副本和完整性报告，再检查桌面 AI 协助及 [CLI 和 MCP 入口](automation.md#启动后在等什么)。另记需要桌面或音频设备的检查。
 4. 随发布记录版本、对应源码、依赖声明、构建配置、验证范围和压缩包的 SHA-256。Windows 可用 `Get-FileHash -Algorithm SHA256` 生成摘要。应用配置、缓存、恢复记录和 MCP 审计均保存在本地。
+
+### Linux 运行环境
+
+- **GNU**（`x86_64-unknown-linux-gnu`）：默认选项，在 Ubuntu 22.04（glibc 2.35）构建和验收。需要系统的桌面及 ALSA 运行库，不承诺兼容更旧的 glibc。
+- **musl**（`x86_64-unknown-linux-musl`）：面向 Alpine 3.23，在 Alpine 容器中以 `-C target-feature=-crt-static` 构建，保留与 GNU 包相同的 GUI 和音频功能。程序需要 Alpine 的动态加载器及系统运行库，不是全静态包。
+
+普通 Alpine 桌面通常已安装部分依赖。可按需安装以下运行库和 CJK 字体；安装后仍需可用的 X11 或 Wayland 会话及 ALSA 默认设备。
+
+```sh
+apk add alsa-lib libgcc libstdc++ fontconfig font-noto-cjk \
+  wayland-libs-client libxkbcommon libx11 libxcursor libxi libxrandr libxinerama libxkbcommon-x11
+```
+
+虚拟 X11 启动检查不验证原生 Wayland 交互或实体音频设备。其他发行版可按 [Linux 源码构建](../README.md#linux)安装依赖后自行构建。
+
+### Windows 构建路径重映射
 
 Windows 本地构建时可重映射源码、Cargo 缓存和工具链路径，减少诊断字符串带出的本机信息。以下命令在导出的源码根目录和新的 PowerShell 会话中执行。使用自定义原生构建环境时，把其路径前缀纳入检查。
 

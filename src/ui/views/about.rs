@@ -142,14 +142,31 @@ fn open_in_browser(url: &str) -> bool {
     result as usize > 32
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_in_browser(url: &str) -> bool {
+    use std::process::{Command, Stdio};
+
+    let child = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    // Reap the helper in the background so it does not linger as a zombie.
+    child.is_ok_and(|mut child| {
+        std::thread::spawn(move || child.wait());
+        true
+    })
+}
+
 fn open_project_link(ui: &mut Ui<'_>, live: bool, path: &str) {
     let url = format!("{REPOSITORY}{path}");
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     if live && open_in_browser(&url) {
         return;
     }
     ui.copy_text(url);
-    ui.toast(if live && cfg!(windows) {
+    ui.toast(if live && !cfg!(target_os = "macos") {
         "无法打开浏览器，链接已复制"
     } else {
         "链接已复制"

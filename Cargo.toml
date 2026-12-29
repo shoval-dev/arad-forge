@@ -3,12 +3,13 @@ license = "GPL-3.0-only"
 name = "arad-forge"
 version = "0.1.7"
 edition = "2024"
+rust-version = "1.97"
 repository = "https://github.com/shoval-dev/arad-forge"
 description = "Desktop workbench and automation tools for DNF PVF and NPK archives"
 
 [features]
 default = ["gui"]
-gui = ["dep:cpui", "dep:cpui-render", "dep:serde", "dep:serde_json", "dep:windows-sys"]
+gui = ["dep:cpui", "dep:cpui-render", "dep:serde", "dep:serde_json", "dep:windows-sys", "dep:alsa"]
 
 [dependencies]
 aes = "0.8"
@@ -38,6 +39,9 @@ windows-sys = { version = "0.61", optional = true, features = ["Win32_UI_Shell",
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = { version = "0.11.0", optional = true }
 
 [build-dependencies]
 embed-resource = "3.0"

@@ -110,9 +110,102 @@ fn sound_library_uses_matching_client_and_preserves_rate() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(windows)]
 #[test]
-#[ignore = "opens Windows output device at zero volume"]
+fn sound_library_matches_client_names_and_each_loose_path_component() {
+    use arad_forge::service::sound::SoundLibrary;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("client");
+    std::fs::create_dir_all(root.join("sOUNDPACKS")).unwrap();
+    std::fs::create_dir_all(root.join("MuSiC/地图/Town")).unwrap();
+    // A nearer, case-mismatched config takes priority over a parent's exact name.
+    std::fs::write(dir.path().join("audio.xml"), "invalid").unwrap();
+    std::fs::write(
+        root.join("Audio.XML"),
+        r#"<AudioTagDatabase>
+        <EFFECT ID="hit" FILE="Sounds\Hit.WAV"/>
+        <MUSIC ID="bgm" FILE="music\地图/tOwn/intro.wav"/>
+        <MUSIC ID="bad" FILE="Music/../intro.wav"/>
+    </AudioTagDatabase>"#,
+    )
+    .unwrap();
+    let wav = super::media_audio::pcm_wav();
+    std::fs::write(
+        root.join("sOUNDPACKS/Pack.nPk"),
+        super::fixtures::build_synthetic_npk(&[("sounds/hit.wav", &wav)]),
+    )
+    .unwrap();
+    std::fs::write(root.join("MuSiC/地图/Town/Intro.WaV"), &wav).unwrap();
+    let lib = SoundLibrary::open(&root.join("Script.pvf")).unwrap();
+    for id in ["hit", "bgm", "MUSIC/地图/TOWN/INTRO.WAV"] {
+        assert_eq!(
+            lib.decode(id, 0).unwrap()[0][0].samples,
+            [-32768, 0, 32512, -16384]
+        );
+    }
+    assert!(lib.decode("bad", 0).unwrap_err().contains("无效"));
+    assert!(
+        lib.decode("Music/missing.wav", 0)
+            .unwrap_err()
+            .contains("不存在")
+    );
+}
+
+#[test]
+fn loose_sound_prefers_exact_spelling_and_rejects_ambiguous_fallbacks() {
+    use arad_forge::service::sound::SoundLibrary;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("audio.xml"), "<AudioTagDatabase/>").unwrap();
+    std::fs::write(root.join("Hit.wav"), super::media_audio::pcm_wav()).unwrap();
+    if root.join("hit.wav").exists() {
+        return; // This filesystem does not support case-distinct siblings.
+    }
+    std::fs::write(root.join("hit.wav"), b"invalid").unwrap();
+    let lib = SoundLibrary::open(root).unwrap();
+    assert!(lib.decode("Hit.wav", 0).is_ok());
+    assert!(lib.decode("HIT.WAV", 0).unwrap_err().contains("冲突"));
+}
+
+#[test]
+fn sound_lookup_ignores_case_aliases_of_the_wrong_type() {
+    use arad_forge::service::sound::SoundLibrary;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("audio.xml")).unwrap();
+    if root.join("Audio.XML").exists() {
+        return; // This filesystem does not support case-distinct siblings.
+    }
+    let wav = super::media_audio::pcm_wav();
+    std::fs::write(
+        root.join("Audio.XML"),
+        r#"<AudioTagDatabase>
+        <EFFECT ID="hit" FILE="Sound/Hit.wav"/>
+        <MUSIC ID="song" FILE="Music/Intro.wav"/>
+        </AudioTagDatabase>"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("SoundPacks"), b"not a directory").unwrap();
+    std::fs::create_dir(root.join("soundpacks")).unwrap();
+    std::fs::write(
+        root.join("soundpacks/Pack.npk"),
+        super::fixtures::build_synthetic_npk(&[("sound/hit.wav", &wav)]),
+    )
+    .unwrap();
+    std::fs::write(root.join("Music"), b"not a directory").unwrap();
+    std::fs::create_dir_all(root.join("mUsIc/Intro.wav")).unwrap();
+    std::fs::write(root.join("mUsIc/INTRO.WAV"), &wav).unwrap();
+    let library = SoundLibrary::open(root).unwrap();
+    for id in ["hit", "song"] {
+        assert_eq!(
+            library.decode(id, 0).unwrap()[0][0].samples,
+            [-32768, 0, 32512, -16384]
+        );
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", feature = "gui")))]
+#[test]
+#[ignore = "opens the output device at zero volume"]
 fn sound_single_shot_stops_at_original_duration() {
     use arad_forge::{
         core::media::audio::{AudioFormat, DecodedAudio},

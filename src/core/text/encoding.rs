@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 use encoding_rs::{BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS, UTF_8, UTF_16LE};
 
+#[cfg(any(not(windows), test))]
+mod zh_table;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EncodingChoice {
     #[default]
@@ -202,8 +205,13 @@ pub fn to_taiwan_variants(source: &str) -> String {
     out
 }
 
+#[cfg(windows)]
+const LCMAP_TRADITIONAL_CHINESE: u32 = 0x0400_0000;
+#[cfg(windows)]
+const LCMAP_SIMPLIFIED_CHINESE: u32 = 0x0200_0000;
+
 /// Converts Simplified/Traditional Chinese characters via Win32 `LCMapStringEx`,
-/// returning the input unchanged on non-Windows platforms or error.
+/// returning the input unchanged on error.
 #[cfg(windows)]
 fn lcmap_chinese(source: &str, flags: u32) -> String {
     #[link(name = "kernel32")]
@@ -256,27 +264,39 @@ fn lcmap_chinese(source: &str, flags: u32) -> String {
         return source.to_owned();
     }
     let out_len = (written as usize).min(dst_u16.len());
+    // cchSrc is explicit: a trailing NUL belongs to the input.
     String::from_utf16_lossy(&dst_u16[..out_len])
-        .trim_end_matches('\0')
-        .to_owned()
+}
+
+/// Maps every character found in a sorted one-to-one table, mirroring the
+/// per-character behaviour of `LCMapStringEx` on platforms without it.
+#[cfg(any(not(windows), test))]
+fn map_chars(source: &str, table: &[(char, char)]) -> String {
+    source
+        .chars()
+        .map(|ch| {
+            table
+                .binary_search_by_key(&ch, |&(from, _)| from)
+                .map_or(ch, |index| table[index].1)
+        })
+        .collect()
 }
 
 /// Converts Simplified Chinese characters to Traditional Chinese via Win32 `LCMapStringEx`,
-/// returning the input unchanged on non-Windows platforms or error.
+/// or a built-in character table on other platforms.
 pub fn to_traditional(source: &str) -> String {
     #[cfg(windows)]
     {
-        const LCMAP_TRADITIONAL_CHINESE: u32 = 0x0400_0000;
         lcmap_chinese(source, LCMAP_TRADITIONAL_CHINESE)
     }
     #[cfg(not(windows))]
     {
-        source.to_owned()
+        map_chars(source, zh_table::SIMPLIFIED_TO_TRADITIONAL)
     }
 }
 
 /// Converts Traditional / Taiwan-variant Chinese characters to Simplified Chinese via
-/// Win32 `LCMapStringEx`, normalizing Taiwan orthographic variants (`鍊`/`裏`/`臺`) first.
+/// Win32 `LCMapStringEx` (a built-in table elsewhere), normalizing Taiwan orthographic variants (`鍊`/`裏`/`臺`) first.
 pub fn to_simplified(source: &str) -> String {
     if source.is_ascii() {
         return source.to_owned();
@@ -292,11 +312,49 @@ pub fn to_simplified(source: &str) -> String {
     }
     #[cfg(windows)]
     {
-        const LCMAP_SIMPLIFIED_CHINESE: u32 = 0x0200_0000;
         lcmap_chinese(&pre, LCMAP_SIMPLIFIED_CHINESE)
     }
     #[cfg(not(windows))]
     {
-        pre
+        map_chars(&pre, zh_table::TRADITIONAL_TO_SIMPLIFIED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zh_table::{SIMPLIFIED_TO_TRADITIONAL, TRADITIONAL_TO_SIMPLIFIED};
+
+    #[test]
+    fn chinese_tables_are_sorted_and_preserve_unmapped_text() {
+        for table in [SIMPLIFIED_TO_TRADITIONAL, TRADITIONAL_TO_SIMPLIFIED] {
+            assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
+            assert!(table.iter().all(|&(from, to)| from != to));
+            assert_eq!(map_chars("A한あ𠀀\0", table), "A한あ𠀀\0");
+        }
+        assert_eq!(to_traditional("为众签钟着里干\0"), "為眾簽鐘著里干\0");
+        assert_eq!(to_simplified("鍊裏臺砲著"), "链里台炮着");
+    }
+
+    // Compare raw mappings, not Taiwan search aliases. Check unmapped inputs
+    // too: iterating only the pairs would miss omissions in either table.
+    #[cfg(windows)]
+    #[test]
+    fn chinese_table_matches_windows() {
+        for (flags, table) in [
+            (LCMAP_TRADITIONAL_CHINESE, SIMPLIFIED_TO_TRADITIONAL),
+            (LCMAP_SIMPLIFIED_CHINESE, TRADITIONAL_TO_SIMPLIFIED),
+        ] {
+            for ch in char::MIN..=char::MAX {
+                let mut buf = [0; 4];
+                let source = ch.encode_utf8(&mut buf);
+                assert_eq!(
+                    map_chars(source, table),
+                    lcmap_chinese(source, flags),
+                    "U+{:04X}, flags={flags:#x}",
+                    ch as u32
+                );
+            }
+        }
     }
 }

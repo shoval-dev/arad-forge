@@ -26,6 +26,15 @@ pub struct WorkspaceBookmark {
     pub inspector: usize,
 }
 
+/// Recent-list identity: Windows paths ignore ASCII case, others are exact.
+fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 impl WorkspaceBookmark {
     pub(crate) fn valid_path(path: &str) -> bool {
         !path.is_empty() && path.len() <= 4096 && !path.contains('\0')
@@ -183,8 +192,7 @@ impl UserPrefs {
         if norm.is_empty() {
             return;
         }
-        self.recent_archives
-            .retain(|p| !p.eq_ignore_ascii_case(norm));
+        self.recent_archives.retain(|p| !same_path(p, norm));
         self.recent_archives.insert(0, norm.to_owned());
         self.recent_archives.truncate(MAX_RECENT);
         // Keep the stored spelling in sync with the recent entry on Windows.
@@ -199,10 +207,8 @@ impl UserPrefs {
     }
 
     pub fn remove_recent(&mut self, path: &str) {
-        self.workspaces
-            .retain(|w| !w.source.eq_ignore_ascii_case(path));
-        self.recent_archives
-            .retain(|p| !p.eq_ignore_ascii_case(path));
+        self.workspaces.retain(|w| !same_path(&w.source, path));
+        self.recent_archives.retain(|p| !same_path(p, path));
     }
 
     /// Parses either JSON (`prefs.json`) or legacy TSV (`prefs.tsv`) automatically.
@@ -467,5 +473,16 @@ mod tests {
         assert_eq!(prefs.workspaces[0].source, "Fixture.pvf");
         prefs.remove_recent("fixture.pvf");
         assert!(prefs.workspaces.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod same_path_tests {
+    use super::same_path;
+
+    #[test]
+    fn recent_entries_ignore_ascii_case_only_on_windows() {
+        assert!(same_path("a/Script.pvf", "a/Script.pvf"));
+        assert_eq!(same_path("a/Script.pvf", "a/script.pvf"), cfg!(windows));
     }
 }

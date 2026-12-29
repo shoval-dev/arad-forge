@@ -1,19 +1,34 @@
 # Collect upstream license and attribution files from the locked Cargo sources.
+param(
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl')]
+    [string] $Target = 'x86_64-pc-windows-msvc',
+    [string] $Destination = 'dist/third-party'
+)
+
 $ErrorActionPreference = 'Stop'
-$metadata = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
+$metadata = cargo metadata --locked --format-version 1 --filter-platform $Target
 if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
 $graph = $metadata | ConvertFrom-Json
-$dest = Join-Path (Get-Location) 'dist/third-party'
+$dest = $Destination
 New-Item -ItemType Directory -Force $dest | Out-Null
 # AccessKit's published crates omit the workspace license files. These files
-# are vendored from the corresponding upstream release tags. All four tags
+# are vendored from the corresponding upstream release tags. These tags
 # have identical license and author files; update this map and the files
 # together when upgrading. Fail closed on a version change.
 $accesskitVersions = @{
     'accesskit' = '0.25.2'
     'accesskit_consumer' = '0.39.3'
-    'accesskit_windows' = '0.35.3'
     'accesskit_winit' = '0.34.3'
+}
+if ($Target -eq 'x86_64-pc-windows-msvc') {
+    $accesskitVersions['accesskit_windows'] = '0.35.3'
+} else {
+    $accesskitVersions['accesskit_unix'] = '0.24.2'
+    $accesskitVersions['accesskit_atspi_common'] = '0.21.2'
+    # The non-Windows binary embeds tables derived from OpenCC.
+    $openccDest = Join-Path $dest 'opencc'
+    New-Item -ItemType Directory -Force $openccDest | Out-Null
+    Copy-Item -LiteralPath 'third-party/opencc/LICENSE','third-party/opencc/README.md' -Destination $openccDest
 }
 $accesskitFiles = @('LICENSE-MIT', 'LICENSE-APACHE', 'LICENSE.chromium', 'AUTHORS')
 $accesskitRoot = Join-Path (Get-Location) 'third-party/accesskit'
@@ -37,10 +52,7 @@ foreach ($file in $accesskitFiles) {
 @(
     'AccessKit upstream license and attribution files:'
     'https://github.com/AccessKit/accesskit'
-    'accesskit-v0.25.2'
-    'accesskit_consumer-v0.39.3'
-    'accesskit_windows-v0.35.3'
-    'accesskit_winit-v0.34.3'
+    $accesskitVersions.Keys | Sort-Object | ForEach-Object { "$_-v$($accesskitVersions[$_])" }
 ) | Set-Content -Encoding utf8 (Join-Path $accesskitDest 'SOURCE.txt')
 # Collect notices for other resolved packages.
 $index = @()
@@ -59,9 +71,9 @@ foreach ($pkg in $graph.packages) {
     }
     foreach ($file in $files) {
         $relative = [IO.Path]::GetRelativePath($root, $file.FullName)
-        $target = Join-Path $folder $relative
-        New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
-        Copy-Item -LiteralPath $file.FullName -Destination $target
+        $outputFile = Join-Path $folder $relative
+        New-Item -ItemType Directory -Force (Split-Path $outputFile) | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $outputFile
     }
     $index += "$($pkg.name) $($pkg.version) | $($pkg.license) | $($pkg.repository)"
 }

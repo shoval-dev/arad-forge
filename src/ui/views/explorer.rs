@@ -144,7 +144,7 @@ fn file_row_label(ui: &mut Ui<'_>, row: FileRowDisplay<'_>) {
             let dash_w = measure(small, "— ");
             let note_w = note_full.as_deref().map_or(0.0, |s| measure(small, s));
             let full_w = measure(font, row.file);
-            let file_w = note_full.as_deref().map_or(budget, |_| {
+            let mut file_w = note_full.as_deref().map_or(budget, |_| {
                 // Short localized names often distinguish otherwise similar monster/skill paths.
                 let note_budget = if row.file.ends_with(".mob") || row.file.ends_with(".skl") {
                     (budget - 6.0 * theme.font_size).clamp(budget * 0.50, budget * 0.64)
@@ -158,10 +158,25 @@ fn file_row_label(ui: &mut Ui<'_>, row: FileRowDisplay<'_>) {
                 let folded = format!("…{suffix}");
                 let prefix_w = measure(font, prefix);
                 let folded_w = measure(font, &folded);
-                (prefix_w >= available * 0.42 && folded_w < full_w).then_some(folded)
+                (prefix_w >= available * 0.5 && folded_w < full_w).then_some(folded)
             });
             let use_folded = folded_label.is_some();
             let chosen_file = folded_label.as_deref().unwrap_or(row.file);
+            // A percentage alone can leave only the extension under wide fonts.
+            // Keep three identifying digits if we can still reserve at least
+            // three em for the note, including its separator and ellipsis.
+            if use_folded
+                && file_w < budget
+                && let Some((stem, ext)) = chosen_file.rsplit_once('.')
+                && let Some(digits) = stem.get(stem.len().saturating_sub(3)..)
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                let tail_w = measure(font, &format!("…{digits}.{ext}")) + 1.0;
+                let min_note = (dash_w + measure(small, "…")).max(3.0 * theme.font_size_sm);
+                if tail_w + GAP + min_note <= budget {
+                    file_w = file_w.max(tail_w);
+                }
+            }
             let file_head = if use_folded { 0.0 } else { 0.45 };
             let shown_file = fit_tree_text(ui, font, chosen_file, file_w, file_head);
             let shown_file_w = measure(font, &shown_file);

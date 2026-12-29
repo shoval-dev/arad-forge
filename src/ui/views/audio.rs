@@ -2,7 +2,7 @@
 //! On-demand background decoding and a single audio transport for the active entry.
 
 use crate::core::media::audio::{DecodedAudio, decode_audio_while};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::service::audio::AudioPlayer;
 use crate::service::prefs::DEFAULT_PREVIEW_VOLUME;
 use crate::ui::shell::AradForgeApp;
@@ -17,7 +17,7 @@ struct DecodeTask {
     result: mpsc::Receiver<DecodeResult>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Playback {
     Stopped,
@@ -35,9 +35,9 @@ struct Transport {
     looping: bool,
     position: f64,
     ignore_held_slider: bool,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     playback: Playback,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     queued_gain: u32,
 }
 
@@ -49,9 +49,9 @@ impl Default for Transport {
             looping: false,
             position: 0.0,
             ignore_held_slider: false,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "linux", test))]
             playback: Playback::Stopped,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "linux", test))]
             queued_gain: 0,
         }
     }
@@ -63,8 +63,11 @@ impl Transport {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(super) trait Output {
+    fn check_device(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn position(&self) -> f64;
     fn play_from(&mut self, position: f64, volume: u32) -> Result<(), String>;
     fn pause(&mut self) -> Result<(), String>;
@@ -72,8 +75,12 @@ pub(super) trait Output {
     fn stop(&mut self) -> Result<(), String>;
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Output for AudioPlayer {
+    #[cfg(target_os = "linux")]
+    fn check_device(&self) -> Result<(), String> {
+        AudioPlayer::check_device(self)
+    }
     fn position(&self) -> f64 {
         self.position()
     }
@@ -91,7 +98,7 @@ impl Output for AudioPlayer {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl Transport {
     // The device owns the cursor only while running. Once paused, its queued
     // PCM may no longer match either slider, including the baked-in gain.
@@ -106,6 +113,12 @@ impl Transport {
     }
 
     fn tick(&mut self, player: &mut impl Output, duration: f64) -> Result<(), String> {
+        // An asynchronous worker failure freezes the cursor short of the end.
+        // Surface it once instead of polling forever or looping a failed voice.
+        if let Err(error) = player.check_device() {
+            self.playback = Playback::Stopped;
+            return Err(error);
+        }
         let was_playing = self.playback == Playback::Playing;
         if was_playing && self.queued_gain != self.gain() {
             // Freeze before reading the cursor. Silent PCM would keep advancing
@@ -254,14 +267,14 @@ impl Transport {
 
 /// One member of a script sound group. Use the same cursor and gain rules as
 /// the audio tab; finishing one member must not restart it with the others.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(super) struct SoundVoice<P> {
     player: P,
     duration: f64,
     transport: Transport,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl<P: Output> SoundVoice<P> {
     pub(super) fn start(mut player: P, duration: f64, volume: u32) -> Result<Self, String> {
         let mut transport = Transport {
@@ -283,7 +296,7 @@ impl<P: Output> SoundVoice<P> {
         Ok(self.transport.playback == Playback::Stopped)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(super) fn device_position(&self) -> f64 {
         self.player.position()
     }
@@ -343,7 +356,7 @@ pub(crate) struct AudioViewerState {
     last_audible: u32,
     status_slider: VolumeSlider,
     panel_slider: VolumeSlider,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     player: Option<AudioPlayer>,
 }
 
@@ -379,7 +392,7 @@ impl AudioViewerState {
     }
 
     fn sync_output(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let (Some(player), Some(audio)) = (&mut self.player, &self.decoded)
             && let Err(error) = self.transport.tick(player, audio.duration_seconds())
         {
@@ -417,7 +430,7 @@ impl AudioViewerState {
     // A hidden audio tab must not start playing a completed request when it
     // is shown again. Already playing audio is independent of pending work.
     pub(crate) fn cancel_pending(&mut self) {
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, target_os = "linux", test))]
         self.transport.cancel_drag();
         self.panel_slider.cancel();
         self.request = None;
@@ -472,7 +485,7 @@ impl AudioViewerState {
         Err(mpsc::TryRecvError::Empty)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn start(&mut self) -> Result<(), String> {
         let audio = self.decoded.as_ref().ok_or("音频尚未解码")?;
         if self.player.is_none() {
@@ -482,9 +495,9 @@ impl AudioViewerState {
             .play(self.player.as_mut().unwrap(), audio.duration_seconds())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn start(&mut self) -> Result<(), String> {
-        Err("当前平台支持音频解析；内置播放目前仅支持 Windows".into())
+        Err("当前平台支持音频解析；内置播放目前仅支持 Windows 和 Linux".into())
     }
 
     fn record(&mut self, result: Result<(), String>) {
@@ -515,7 +528,7 @@ impl AradForgeApp {
         let previous = state.volume();
         let muted = previous == 0;
         let resumable = sound.active_id().is_some();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let resumable = resumable || matches!(state.transport.playback, Playback::Muted { .. });
         let scale = ui.theme().text_scale;
         let shown = state.status_slider.draft.unwrap_or(state.transport.volume);
@@ -659,7 +672,7 @@ impl AradForgeApp {
             }
         }
         let duration = state.decoded.as_ref().map_or(0.0, |a| a.duration_seconds());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let initial_playback = state.transport.playback;
         if state.request.is_some() {
             ui.request_repaint_after(Duration::from_millis(50));
@@ -699,7 +712,7 @@ impl AradForgeApp {
                     }
                     ui.flow().gap(8).items_center().children(|ui| {
                         let busy = state.request.is_some() || play_requested;
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         let busy = busy
                             || matches!(
                                 state.transport.playback,
@@ -724,7 +737,7 @@ impl AradForgeApp {
                                 ui.request_repaint();
                             }
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         {
                             let playback = state.transport.playback;
                             let paused = matches!(playback, Playback::Paused { .. });
@@ -781,7 +794,7 @@ impl AradForgeApp {
                     // Apply stop, pause, loop and mute before deciding whether to
                     // restart a track that reached its end in this frame.
                     state.sync_output();
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     let previous = state.transport.position;
                     // CPUI can retain both the active slider and the button
                     // across focus changes. Wait for release or a fresh press.
@@ -808,7 +821,7 @@ impl AradForgeApp {
                         changed = seek.changed();
                         held = seek.pressed();
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if let Some(player) = &mut state.player
                         && (changed || state.transport.playback == Playback::Dragging)
                     {
@@ -825,7 +838,7 @@ impl AradForgeApp {
                             state.record(r);
                         }
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "linux")))]
                     let _ = (changed, held);
                     ui.separator();
                     ui.key("panel-volume", |ui| {
@@ -847,7 +860,7 @@ impl AradForgeApp {
                         log.outcome("media.audio_play", r.is_ok(), []);
                         state.record(r);
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if initial_playback != state.transport.playback {
                         ui.request_repaint();
                     } else if state.transport.playback == Playback::Playing {
@@ -882,6 +895,7 @@ mod transport_tests {
         cursor: f64,
         calls: Vec<Call>,
         fail_next: bool,
+        disconnected: bool,
     }
 
     impl Recorder {
@@ -895,6 +909,12 @@ mod transport_tests {
     }
 
     impl Output for Recorder {
+        fn check_device(&self) -> Result<(), String> {
+            if self.disconnected {
+                return Err("device disconnected".into());
+            }
+            Ok(())
+        }
         fn position(&self) -> f64 {
             self.cursor
         }
@@ -924,6 +944,16 @@ mod transport_tests {
         output.calls.clear();
         output.cursor = 2.5;
         (transport, output)
+    }
+
+    #[test]
+    fn failed_worker_stops_polling_without_looping() {
+        let (mut transport, mut output) = playing();
+        transport.looping = true;
+        output.disconnected = true;
+        assert!(transport.tick(&mut output, END).is_err());
+        assert_eq!(transport.playback, Playback::Stopped);
+        assert!(output.calls.is_empty());
     }
 
     fn dragging() -> (Transport, Recorder) {

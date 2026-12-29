@@ -11,7 +11,7 @@
 | WAV | PCM 8 / 16 / 24 / 32 位及 32 位浮点。 |
 | Ogg | Vorbis。其他编解码格式（如 Opus）会报告不支持。 |
 
-播放器将音频转换成有大小上限的交错 PCM16，支持单声道或双声道、8–192 kHz，解码后最多 64 MiB。Windows 通过 WinMM 输出。播放、暂停、进度、停止和音量可在面板上操作，音量与[脚本声音预览](sound-tags.md)共用。
+播放器将音频转换成有大小上限的交错 PCM16，支持单声道或双声道、8–192 kHz，解码后最多 64 MiB。Windows 通过 WinMM 输出，Linux 通过 ALSA 默认设备输出（PipeWire、PulseAudio 需启用各自的 ALSA 插件）。播放、暂停、进度、停止和音量可在面板上操作，音量与[脚本声音预览](sound-tags.md)共用。
 
 ## 挂载贴图库
 

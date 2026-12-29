@@ -1,8 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Native PCM playback, without an audio framework or a bundled FMOD DLL.
+//! Native PCM playback without a bundled FMOD DLL: WinMM on Windows, ALSA
+//! (which PipeWire and PulseAudio both provide) on Linux.
+
+#[cfg(any(windows, all(target_os = "linux", feature = "gui")))]
+fn check_pcm(audio: &crate::core::media::audio::DecodedAudio) -> Result<(), String> {
+    if !(1..=2).contains(&audio.channels)
+        || !(8_000..=192_000).contains(&audio.sample_rate)
+        || audio.samples.is_empty()
+        || !audio
+            .samples
+            .len()
+            .is_multiple_of(usize::from(audio.channels))
+        || audio.samples.len() > 32 * 1024 * 1024
+    {
+        return Err("无效或过大的 PCM 播放数据".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, all(target_os = "linux", feature = "gui")))]
+fn start_frame(seconds: f64, frames: usize, rate: u32) -> usize {
+    let rate = f64::from(rate);
+    if seconds >= frames as f64 / rate {
+        return frames;
+    }
+    // A device cursor converted to seconds and back can be just below an
+    // integer frame. Never drop a sample on each successive gain change.
+    ((seconds * rate).round() as usize).min(frames - 1)
+}
 
 #[cfg(windows)]
 mod winmm {
+    use super::{check_pcm, start_frame};
     use crate::core::media::audio::DecodedAudio;
     use std::sync::Arc;
 
@@ -74,16 +103,6 @@ mod winmm {
         ))
     }
 
-    fn start_frame(seconds: f64, frames: usize, rate: u32) -> usize {
-        let rate = f64::from(rate);
-        if seconds >= frames as f64 / rate {
-            return frames;
-        }
-        // A device cursor converted to seconds and back can be just below an
-        // integer frame. Never drop a sample on each successive gain change.
-        ((seconds * rate).round() as usize).min(frames - 1)
-    }
-
     fn fill_pcm(buffer: &mut Vec<i16>, samples: &[i16], volume: u32) {
         buffer.clear();
         buffer.reserve_exact(samples.len());
@@ -109,17 +128,7 @@ mod winmm {
 
     impl AudioPlayer {
         pub fn new(audio: Arc<DecodedAudio>) -> Result<Self, String> {
-            if !(1..=2).contains(&audio.channels)
-                || !(8_000..=192_000).contains(&audio.sample_rate)
-                || audio.samples.is_empty()
-                || !audio
-                    .samples
-                    .len()
-                    .is_multiple_of(usize::from(audio.channels))
-                || audio.samples.len() > 32 * 1024 * 1024
-            {
-                return Err("无效或过大的 PCM 播放数据".into());
-            }
+            check_pcm(&audio)?;
             let align = audio.channels * 2;
             let fmt = WaveFormat {
                 tag: 1,
@@ -307,3 +316,8 @@ mod winmm {
 
 #[cfg(windows)]
 pub use winmm::AudioPlayer;
+
+#[cfg(all(target_os = "linux", feature = "gui"))]
+mod linux;
+#[cfg(all(target_os = "linux", feature = "gui"))]
+pub use linux::AudioPlayer;

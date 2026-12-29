@@ -1,0 +1,116 @@
+name: Linux GUI Package
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: Linux package platform suffix (linux-x64 or linux-x64-musl)
+        type: string
+        required: true
+    outputs:
+      package_name:
+        description: Validated release archive name
+        value: ${{ jobs.build.outputs.package_name }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.platform }} (GUI)
+    # Build the GNU package against the runtime libraries of Ubuntu 22.04.
+    runs-on: ubuntu-22.04
+    outputs:
+      package_name: ${{ steps.package_name.outputs.name }}
+    env:
+      CARGO_TERM_COLOR: always
+      PLATFORM: ${{ inputs.platform }}
+      ALPINE_RELEASE: '3.23'
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust stable for metadata and native GNU builds
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-unknown-linux-gnu
+      - name: Resolve Linux package name and target
+        id: package_name
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'push') { $env:GITHUB_REF_NAME }
+          $name = ./tools/release-package-name.ps1 -Platform $env:PLATFORM -Tag $tag -Commit $env:GITHUB_SHA
+          $target = if ($env:PLATFORM -eq 'linux-x64-musl') { 'x86_64-unknown-linux-musl' } else { 'x86_64-unknown-linux-gnu' }
+          "PACKAGE_NAME=$name" >> $env:GITHUB_ENV
+          "LINUX_TARGET=$target" >> $env:GITHUB_ENV
+          "name=$name" >> $env:GITHUB_OUTPUT
+      - name: Install GNU system libraries and X11 smoke-test tools
+        if: inputs.platform == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libasound2-dev fonts-noto-cjk xvfb xauth x11-utils
+      - name: Configure optional About author
+        env:
+          ABOUT_AUTHOR: ${{ vars.ARAD_FORGE_ABOUT_AUTHOR }}
+        shell: pwsh
+        run: |
+          if ($env:ABOUT_AUTHOR) {
+            Set-Content -LiteralPath assets/about-author.local.txt -Value $env:ABOUT_AUTHOR -Encoding utf8
+          }
+      - name: Build GNU desktop binary
+        if: inputs.platform == 'linux-x64'
+        run: cargo build --release --locked --bin arad-forge --target "$LINUX_TARGET"
+      - name: Build dynamic musl desktop binary in Alpine
+        if: inputs.platform == 'linux-x64-musl'
+        run: |
+          # Native musl libraries are required by ALSA. Keep dynamic loading
+          # enabled so CPUI can use Alpine's X11 and Wayland libraries.
+          docker run --rm -e CARGO_TERM_COLOR -e LINUX_TARGET \
+            -e 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C target-feature=-crt-static' \
+            -v "$GITHUB_WORKSPACE:/work" -w /work "rust:1-alpine$ALPINE_RELEASE" sh -euc '
+              apk add --no-cache build-base pkgconf alsa-lib-dev fontconfig-dev wayland-dev libxkbcommon-dev
+              cargo build --release --locked --bin arad-forge --target "$LINUX_TARGET"
+            '
+      - name: Stage GUI files and licenses
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item README.md, LICENSE dist/
+          ./tools/package-third-party.ps1 -Target $env:LINUX_TARGET
+      - name: Package GUI
+        run: |
+          install -m 755 "target/$LINUX_TARGET/release/arad-forge" dist/arad-forge
+          tar -czf "$PACKAGE_NAME" -C dist arad-forge README.md LICENSE third-party
+      - name: Verify extracted notices and executable
+        run: |
+          SMOKE_ROOT=$(mktemp -d "$RUNNER_TEMP/arad-forge-tar-check.XXXXXX")
+          # A temporary directory owned by the runner is mode 700 by default.
+          # Let the Alpine container read the unpacked archive contents as well.
+          chmod 755 "$SMOKE_ROOT"
+          tar -xzf "$PACKAGE_NAME" -C "$SMOKE_ROOT"
+          test -x "$SMOKE_ROOT/arad-forge"
+          pwsh -NoProfile -File tools/verify-release-notices.ps1 -Directory "$SMOKE_ROOT" -WithOpenCC
+          echo "SMOKE_ROOT=$SMOKE_ROOT" >> "$GITHUB_ENV"
+      - name: Smoke-test Linux GNU package on Ubuntu
+        if: inputs.platform == 'linux-x64'
+        run: bash tools/smoke-test-linux-release.sh "$SMOKE_ROOT"
+      - name: Smoke-test Linux musl package on Alpine
+        if: inputs.platform == 'linux-x64-musl'
+        run: |
+          readelf --program-headers "$SMOKE_ROOT/arad-forge" | grep -F 'Requesting program interpreter: /lib/ld-musl-x86_64.so.1'
+          docker run --rm -v "$SMOKE_ROOT:/package:ro" \
+            -v "$GITHUB_WORKSPACE/tools/smoke-test-linux-release.sh:/smoke.sh:ro" \
+            "alpine:$ALPINE_RELEASE" sh -euc '
+              apk add --no-cache alsa-lib libgcc libstdc++ fontconfig font-noto-cjk \
+                wayland-libs-client libxkbcommon libx11 libxcursor libxi libxrandr libxinerama libxkbcommon-x11 \
+                bash xvfb-run xvfb xauth xwininfo
+              bash /smoke.sh /package
+            '
+      - name: Upload GUI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: ${{ env.PACKAGE_NAME }}
+          if-no-files-found: error
+          retention-days: 30

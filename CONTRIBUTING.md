@@ -61,7 +61,7 @@ cargo doc --locked --no-deps --document-private-items --no-default-features
 1. 先创建草稿 PR。准备合并时，在 PR 页面点击 **Ready for review**，触发格式检查、全特性和无 GUI 两套 Clippy 检查。检查对象是 PR 与 `main` 的模拟合并结果。
 2. 在 PR 的 **Checks** 中查看结果。如果 PR 已经处于待审状态，或上次检查后又有新提交，先点 **Convert to draft**，再点 **Ready for review** 检查最新提交。
 
-只想单独检查某个分支时，可在 **Actions → Windows CI → Run workflow** 选择分支并运行。这种手动运行不计入 PR 的必需检查。需要下载验证包时，请改用 [Windows Release](docs/release.md#构建与验收)。
+只想单独检查某个分支时，可在 **Actions → Windows CI → Run workflow** 选择分支并运行。这种手动运行不计入 PR 的必需检查。需要下载 Windows 或 Linux 验证包时，请改用 [GUI Release](docs/release.md#构建与验收)。
 
 ## 真实样本与隐私
 

@@ -221,7 +221,16 @@ impl SoundDatabase {
     /// Random selects one positive-weight leaf; groups preview all children together;
     /// composition previews IN/LOOP/OUT once in order, without game loops or delays.
     pub fn resolve(&self, id: &str, seed: u64) -> Result<Vec<Vec<String>>, String> {
-        let mut seed = seed;
+        let mut stages = self.resolve_paths(id, seed)?;
+        // Keep the public, normalized NPK keys, but do not lose the original
+        // spelling before looking up a loose file on a case-sensitive volume.
+        for path in stages.iter_mut().flatten() {
+            path.make_ascii_lowercase();
+        }
+        Ok(stages)
+    }
+
+    fn resolve_paths(&self, id: &str, mut seed: u64) -> Result<Vec<Vec<String>>, String> {
         self.walk(id, &mut seed, &mut Vec::new())
     }
     fn walk(
@@ -301,11 +310,75 @@ impl SoundDatabase {
 }
 
 fn safe_path(raw: &str) -> Result<String, String> {
-    let path = raw.replace('\\', "/").to_ascii_lowercase();
+    let path = raw.replace('\\', "/");
     if path.starts_with('/') || path.contains(':') || path.split('/').any(|c| c == "..") {
         return Err(format!("无效的客户端声音路径: {raw}"));
     }
     Ok(path)
+}
+
+/// Resolve one client-local name. Prefer the requested spelling, including on
+/// case-sensitive volumes. Never let read_dir order decide between aliases.
+fn client_child(
+    dir: &Path,
+    name: &str,
+    matches_type: fn(&Path) -> bool,
+    active: &impl Fn() -> bool,
+) -> Result<Option<PathBuf>, String> {
+    // A bare relative source (e.g. Script.pvf) has an empty parent. Unlike
+    // join(), read_dir() needs an explicit current directory in that case.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let exact = dir.join(name);
+    if matches_type(&exact) {
+        return Ok(Some(exact));
+    }
+    let mut found = None;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    for entry in entries.flatten() {
+        if !active() {
+            return Err("声音查找已取消".into());
+        }
+        if entry.file_name().eq_ignore_ascii_case(name) {
+            let path = entry.path();
+            if !matches_type(&path) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(format!("声音资源名称大小写冲突: {name}"));
+            }
+            found = Some(path);
+        }
+    }
+    Ok(found)
+}
+
+fn loose_file(root: &Path, path: &str, active: &impl Fn() -> bool) -> Result<PathBuf, String> {
+    // safe_path has already rejected absolute paths, drives and parent segments.
+    let exact = root.join(path);
+    if exact.is_file() {
+        return Ok(exact);
+    }
+    let mut file = root.to_path_buf();
+    let mut parts = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .peekable();
+    while let Some(part) = parts.next() {
+        let matches_type = if parts.peek().is_some() {
+            Path::is_dir
+        } else {
+            Path::is_file
+        };
+        file = client_child(&file, part, matches_type, active)?
+            .ok_or_else(|| format!("声音文件不存在: {path}"))?;
+    }
+    Ok(file)
 }
 
 pub struct SoundLibrary {
@@ -325,13 +398,15 @@ impl SoundLibrary {
         } else {
             source.parent().ok_or("没有客户端目录")?
         };
-        let root = start
-            .ancestors()
-            .take(3)
-            .find(|p| p.join("audio.xml").is_file())
-            .ok_or("当前资源附近未找到 audio.xml；请从对应客户端目录打开 Script.pvf")?
-            .to_path_buf();
-        let xml_path = root.join("audio.xml");
+        let mut config = None;
+        for dir in start.ancestors().take(3) {
+            if let Some(xml) = client_child(dir, "audio.xml", Path::is_file, &active)? {
+                config = Some((dir.to_path_buf(), xml));
+                break;
+            }
+        }
+        let (root, xml_path) =
+            config.ok_or("当前资源附近未找到 audio.xml；请从对应客户端目录打开 Script.pvf")?;
         if std::fs::metadata(&xml_path)
             .map_err(|e| e.to_string())?
             .len()
@@ -344,14 +419,24 @@ impl SoundLibrary {
         }
         let raw = std::fs::read(&xml_path).map_err(|e| e.to_string())?;
         let database = SoundDatabase::parse_while(&String::from_utf8_lossy(&raw), &active)?;
-        let mut paths: Vec<_> = std::fs::read_dir(root.join("SoundPacks"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("npk")))
-            .collect();
-        paths.sort();
+        let mut paths = Vec::new();
+        if let Some(dir) = client_child(&root, "SoundPacks", Path::is_dir, &active)?
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                if !active() {
+                    return Err("声音索引已取消".into());
+                }
+                let path = entry.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("npk"))
+                {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort_unstable();
         let mut packs = HashMap::new();
         for path in paths {
             if !active() {
@@ -380,7 +465,7 @@ impl SoundLibrary {
         seed: u64,
         active: impl Fn() -> bool,
     ) -> Result<Vec<Vec<Arc<DecodedAudio>>>, String> {
-        let stages = self.database.resolve(id, seed)?;
+        let stages = self.database.resolve_paths(id, seed)?;
         let mut bytes = 0usize;
         let mut decoded = Vec::new();
         let mut open_packs: HashMap<&Path, NpkArchive> = HashMap::new();
@@ -390,7 +475,8 @@ impl SoundLibrary {
                 if !active() {
                     return Err("声音解码已取消".into());
                 }
-                let audio = if let Some(pack) = self.packs.get(&path) {
+                let key = path.to_ascii_lowercase();
+                let audio = if let Some(pack) = self.packs.get(&key) {
                     let npk = match open_packs.entry(pack.as_path()) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
@@ -398,11 +484,11 @@ impl SoundLibrary {
                         }
                     };
                     let raw = npk
-                        .read_slice(&path)
+                        .read_slice(&key)
                         .ok_or_else(|| format!("NPK 条目已失效: {path}"))?;
                     decode_audio_while(raw, &active)?
                 } else {
-                    let file = self.root.join(&path);
+                    let file = loose_file(&self.root, &path, &active)?;
                     if std::fs::metadata(&file)
                         .map_err(|_| format!("声音文件不存在: {path}"))?
                         .len()

@@ -425,14 +425,18 @@ fn offscreen_annotation_controls_hide_without_deleting_directory_notes() {
     let mut app = AradForgeApp::with_prefs(UserPrefs::default());
     app.load_source_sync(memory_pvf(&[("a/item.etc", b"sample")]));
     app.session.annotations.set_dir_note("a", "手工备注");
-    let mut ctx = Context::new(app.current_cpui_theme());
+    // The tab hit boxes move while the sheet slides in. A fixed number of
+    // offscreen frames is not a fixed amount of animation time.
+    let mut ctx = Context::new(cpui::Theme {
+        motion: 0.0,
+        ..app.current_cpui_theme()
+    });
     ctx.set_keymap(arad_forge::ui::default_keymap());
     let mut target = Offscreen::new(1280., 860., 1.).unwrap();
     ctx.frame(&mut target, &mut app);
     ctx.input.push_shortcut(Shortcut::parse("ctrl-,").unwrap());
-    for _ in 0..6 {
-        ctx.frame(&mut target, &mut app);
-    }
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
     click(&mut ctx, &mut target, &mut app, "文件树与备注");
     ctx.frame(&mut target, &mut app);
     use arad_forge::core::catalog::{AnnotationProfile, FileHover, SummaryLanguage};
@@ -1792,7 +1796,8 @@ fn offscreen_tree_and_search_unify_file_name_display_across_mixed_siblings() {
 
     let mut app = AradForgeApp::with_prefs(UserPrefs::default());
     app.show_right = false;
-    app.left_pane_width = 380.0;
+    // Linux fallback fonts are wider and would elide the longest name.
+    app.left_pane_width = if cfg!(windows) { 380.0 } else { 600.0 };
     app.load_source_sync(memory_pvf(&files));
     app.session.expand_ancestors(&rows[0].0);
     let mut ctx = Context::new(app.current_cpui_theme());
@@ -4111,7 +4116,16 @@ fn hover_ui_control_img_path(ctx: &mut Context, target: &mut Offscreen, app: &mu
     ctx.frame(target, app);
     ctx.frame(target, app);
     let canvas = ui_control_bounds(ctx, "文件编辑器").expect("editor canvas");
-    ctx.input.pointer = Some((canvas.x0 as f32 + 132.0, canvas.y0 as f32 + 49.0));
+    // Use the same default font set and metrics as the offscreen editor.
+    // With taller fallback fonts, y=49 is still on the preceding row.
+    let fonts = cpui_render::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    let fm = fonts.metrics(cpui::Font::mono(app.editor.font_size()));
+    let line_h = (fm.ascent + fm.descent + 6.0).round().max(16.0);
+    // Third row, past the line-number gutter, tab and opening backtick.
+    ctx.input.pointer = Some((
+        canvas.x0 as f32 + 36.0 + 12.0 * fm.cell.max(6.5),
+        canvas.y0 as f32 + 2.5 * line_h,
+    ));
     ctx.frame(target, app);
     std::thread::sleep(std::time::Duration::from_millis(170));
     ctx.frame(target, app);

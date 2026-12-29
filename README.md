@@ -8,7 +8,7 @@ DNF 的本地 PVF / NPK 工作台，支持脚本编辑、游戏数据可视化�
 
 - **PVF 编辑**　搜索文件、正文和标签，沿大纲或引用跳转。内置 5,604 条标签注释，支持自定义书签、译名、备注及 JSON 导入导出。批量改动可预检和对比，支持撤销、恢复草稿、校验另存。
 - **游戏数据**　浏览 NPC 商店、商城、世界掉落、物品图鉴、NPC 图鉴、技能树和任务链。可编辑的字段能在表单里直接修改。
-- **地图与媒体**　挂载 NPK 查看地图的基础层、扩展层、背景和对象。预览 ANI 和 IMG、导出 PNG，在 Windows 上试听 WAV 和 Ogg/Vorbis。
+- **地图与媒体**　挂载 NPK 查看地图的基础层、扩展层、背景和对象。预览 ANI 和 IMG、导出 PNG，在 Windows 和 Linux 上试听 WAV 和 Ogg/Vorbis。
 - **命令行**　用 CLI 查询、校验和编辑封包，用 JSONL 在同一会话批量操作。
 
 ## AI 协助
@@ -37,7 +37,9 @@ DNF 的本地 PVF / NPK 工作台，支持脚本编辑、游戏数据可视化�
 
 ## 快速开始
 
-运行 `arad-forge.exe` 后，按 `Ctrl+O` 打开 PVF 或 NPK，按 `Ctrl+P` 找文件。改完按 `Ctrl+S` 应用修改，按 `Ctrl+Shift+S` 另存副本。命令行可用 `arad-forge status Script.pvf --json` 查封包能力，或用 `arad-forge verify Script.pvf --json` 校验。
+从 [Releases](https://github.com/shoval-dev/arad-forge/releases) 下载对应系统的 x64 发行包。Windows 解压后运行 `arad-forge.exe`。Linux 解包后运行 `./arad-forge`：Ubuntu、Debian 等 glibc 发行版选择 `linux-x64`，Alpine 选择动态链接的 `linux-x64-musl`。[查看 Linux 运行依赖](docs/release.md#linux-运行环境)。
+
+按 `Ctrl+O` 打开 PVF 或 NPK，按 `Ctrl+P` 找文件。改完按 `Ctrl+S` 应用修改，按 `Ctrl+Shift+S` 另存副本。命令行可用 `arad-forge status Script.pvf --json` 查封包能力，或用 `arad-forge verify Script.pvf --json` 校验。
 
 [首次编辑与另存](docs/user-guide.md#应用与另存) · [生成练习封包](docs/pvf-recovery.md#从零建立并运行实验)
 
@@ -51,6 +53,24 @@ cargo build --release --locked
 ```
 
 只需要 CLI 和 Stdio MCP 时，构建加 `--no-default-features`。
+
+### Linux
+
+需要 Rust 1.97 或更新版本。安装编译依赖后构建：
+
+```bash
+# Arch
+sudo pacman -S --needed base-devel pkgconf fontconfig wayland libxkbcommon alsa-lib
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libasound2-dev
+
+cargo build --release --locked
+./target/release/arad-forge
+```
+
+试听使用 ALSA 默认设备。Arch 上使用 PipeWire 时需安装 `pipewire-alsa`，使用 PulseAudio 时需安装 `pulseaudio-alsa`。
+
+已知限制：暂不支持把条目拖出到其他程序；原生 Wayland 下暂不支持把文件拖入窗口。
 
 ## 文档
 

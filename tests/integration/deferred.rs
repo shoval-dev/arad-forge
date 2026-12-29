@@ -475,3 +475,33 @@ fn search_and_collector_share_two_mib_boundary_and_skip_binary_prefix() {
 fn with_source<R>(session: &WorkspaceSession, f: impl FnOnce(&Source) -> R) -> Option<R> {
     session.source.as_ref().map(|arc| f(&arc.read().unwrap()))
 }
+
+#[test]
+fn etc_preview_distinguishes_literal_question_runs_from_decode_errors() {
+    let path = "etc/catalog.etc";
+    let ordinary_path = "etc/ordinary.etc";
+    let text = "[avatar]\n120000\t39032\t//\t한글\t金色????\n";
+    let source = Source::Classic(ClassicPack::from_memory_files(
+        b"catalog".to_vec(),
+        1,
+        CLASSIC_XOR_KEY,
+        TextEncoding::UTF8,
+        &[(path, text.as_bytes()), (ordinary_path, b"// ready?\n")],
+    ));
+
+    let Rendered::Text {
+        text: preview,
+        lossless,
+        note,
+    } = source.render(path, DecompileMode::Structured, false)
+    else {
+        panic!("expected a text preview");
+    };
+    assert_eq!(preview, text);
+    assert!(lossless);
+    assert!(note.unwrap().contains("原文含连续半角问号"));
+    assert!(matches!(
+        source.render(ordinary_path, DecompileMode::Structured, false),
+        Rendered::Text { note: None, .. }
+    ));
+}

@@ -207,9 +207,9 @@ fn real_media_corpus() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "gui")))]
 #[test]
-#[ignore = "opens the actual Windows audio device"]
+#[ignore = "opens the native audio device at zero volume"]
 fn native_audio_transport() {
     use arad_forge::core::media::audio::DecodedAudio;
     use arad_forge::service::audio::AudioPlayer;
@@ -240,5 +240,5 @@ fn native_audio_transport() {
     p.stop().unwrap();
     assert_eq!(p.position(), 0.0);
     assert!(!p.is_playing());
-    println!("WINMM play/advance/pause/resume/seek/stop OK");
+    println!("native play/advance/pause/resume/seek/stop OK");
 }

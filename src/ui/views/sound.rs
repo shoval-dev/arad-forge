@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Weak, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use {super::audio::SoundVoice, crate::service::audio::AudioPlayer};
 
 type Stages = Vec<Vec<Arc<DecodedAudio>>>;
@@ -72,7 +72,7 @@ pub(crate) struct SoundPreviewState {
     pending: Option<Pending>,
     active_id: Option<Arc<str>>,
     stages: VecDeque<Vec<Arc<DecodedAudio>>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     players: Vec<SoundVoice<AudioPlayer>>,
 }
 
@@ -86,7 +86,7 @@ impl SoundPreviewState {
         self.queued = None;
         self.pending = None;
         self.stages.clear();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.players.clear();
     }
 
@@ -120,7 +120,7 @@ impl SoundPreviewState {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn advance(&mut self, volume: u32) -> Result<(), String> {
         // Visit every group member even if one is still running. Muting must
         // pause them all and must never consume the next composition stage.
@@ -159,7 +159,7 @@ impl SoundPreviewState {
             }
             self.dispatch(request)?;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let starting = self.pending.is_some();
         if let Some(pending) = &self.pending {
             match pending.result.try_recv() {
@@ -178,7 +178,7 @@ impl SoundPreviewState {
             }
         }
         // Keep both the current group and any decoded future stages while muted.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.advance(volume)?;
             if !self.players.is_empty() {
@@ -191,9 +191,9 @@ impl SoundPreviewState {
                 return Ok(());
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         if !self.stages.is_empty() {
-            return Err("音频播放目前仅支持 Windows".into());
+            return Err("音频播放目前仅支持 Windows 和 Linux".into());
         }
         if self.stages.is_empty() {
             self.active_id = None;
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(screen.app.prefs.preview_volume, 100);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn sound_decoded_during_mute_waits_until_unmuted_or_cancelled() {
         let mut screen = Screen::new(960.);
@@ -456,9 +456,9 @@ mod tests {
         assert!(screen.app.media.sound.active_id().is_none());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    #[ignore = "opens the Windows audio device with silent samples"]
+    #[ignore = "opens the audio device with silent samples"]
     fn native_status_mute_freezes_and_resumes_every_voice_and_preserves_next_stage() {
         let mut screen = Screen::new(1440.);
         let silent = Arc::new(DecodedAudio {
@@ -508,6 +508,9 @@ mod tests {
         for i in 0..2 {
             assert!(paused[i] > 0.1 && (held[i] - paused[i]).abs() < 0.03);
             assert!(resumed[i] > held[i] + 0.05);
+        }
+        if screen.find_control("slider").is_none() {
+            screen.click_volume_trigger();
         }
         screen.click("slider");
         assert_eq!(screen.app.media.audio.volume(), 50);
