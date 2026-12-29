@@ -49,7 +49,10 @@ jobs:
         if: inputs.platform == 'linux-x64'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libasound2-dev fonts-noto-cjk xvfb xauth x11-utils
+          # libxkbcommon-dev does not provide the X11 keyboard backend.
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev libasound2-dev \
+            libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxinerama1 \
+            fonts-noto-cjk xvfb xauth x11-utils
       - name: Configure optional About author
         env:
           ABOUT_AUTHOR: ${{ vars.ARAD_FORGE_ABOUT_AUTHOR }}
@@ -103,7 +106,7 @@ jobs:
             -v "$GITHUB_WORKSPACE/tools/smoke-test-linux-release.sh:/smoke.sh:ro" \
             "alpine:$ALPINE_RELEASE" sh -euc '
               apk add --no-cache alsa-lib libgcc libstdc++ fontconfig font-noto-cjk \
-                wayland-libs-client libxkbcommon libx11 libxcursor libxi libxrandr libxinerama libxkbcommon-x11 \
+                wayland-libs-client wayland-libs-cursor libxkbcommon libx11 libxcursor libxi libxrandr libxinerama libxkbcommon-x11 \
                 bash xvfb-run xvfb xauth xwininfo
               bash /smoke.sh /package
             '

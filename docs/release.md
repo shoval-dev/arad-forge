@@ -64,11 +64,20 @@ Windows 解压后运行 `arad-forge.exe`。Linux 解包后运行 `./arad-forge`�
 - **GNU**（`x86_64-unknown-linux-gnu`）：默认选项，在 Ubuntu 22.04（glibc 2.35）构建和验收。需要系统的桌面及 ALSA 运行库，不承诺兼容更旧的 glibc。
 - **musl**（`x86_64-unknown-linux-musl`）：面向 Alpine 3.23，在 Alpine 容器中以 `-C target-feature=-crt-static` 构建，保留与 GNU 包相同的 GUI 和音频功能。程序需要 Alpine 的动态加载器及系统运行库，不是全静态包。
 
-普通 Alpine 桌面通常已安装部分依赖。可按需安装以下运行库和 CJK 字体；安装后仍需可用的 X11 或 Wayland 会话及 ALSA 默认设备。
+两个包都需要桌面会话。若系统缺少运行库，可按发行版安装以下依赖和 CJK 字体；音频预览还需要可用的 ALSA 默认设备。
 
 ```sh
+# Ubuntu / Debian
+sudo apt install libasound2 libfontconfig1 libwayland-client0 libwayland-cursor0 \
+  libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxinerama1 fonts-noto-cjk
+```
+
+在使用 64 位 time_t 包名的发行版上，音频运行库可能名为 `libasound2t64`。
+
+```sh
+# Alpine
 apk add alsa-lib libgcc libstdc++ fontconfig font-noto-cjk \
-  wayland-libs-client libxkbcommon libx11 libxcursor libxi libxrandr libxinerama libxkbcommon-x11
+  wayland-libs-client wayland-libs-cursor libxkbcommon libx11 libxcursor libxi libxrandr libxinerama libxkbcommon-x11
 ```
 
 虚拟 X11 启动检查不验证原生 Wayland 交互或实体音频设备。其他发行版可按 [Linux 源码构建](../README.md#linux)安装依赖后自行构建。
